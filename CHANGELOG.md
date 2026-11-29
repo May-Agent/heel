@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.5](https://github.com/May-Agent/heel/compare/heel-v0.10.4...heel-v0.10.5) - 2026-11-29
+
+### Fixed
+
+- *(linux)* reap zombie ptrace tracees when releasing frozen siblings
+
 ## [0.10.4](https://github.com/May-Agent/heel/compare/heel-v0.10.3...heel-v0.10.4) - 2026-11-29
 
 ### Other
