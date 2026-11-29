@@ -32,6 +32,7 @@ extern "C" {
     fn umask(mask: u32) -> u32;
     fn setitimer(which: i32, new: *const [i64; 4], old: *mut [i64; 4]) -> i32;
     fn signal(signal: i32, handler: usize) -> usize;
+    fn _exit(status: i32) -> !;
 }
 
 extern "C" fn on_alarm(_: i32) {}
@@ -288,6 +289,37 @@ fn fifo_then_open(fifo: &str, writers: usize, iterations: u64, paths: &[String])
     }
 }
 
+/// Spawn three sibling threads, connect to `socket`, and immediately exit the
+/// thread group with `_exit` without joining them. When `from_worker` is true,
+/// a non-leader thread performs the connect and exit so the thread group leader
+/// is seized as a sibling.
+fn connect_exit(socket: &str, from_worker: bool) -> ! {
+    let ready = std::sync::Arc::new(std::sync::Barrier::new(4));
+    for index in 0..3 {
+        let ready = std::sync::Arc::clone(&ready);
+        let socket = socket.to_owned();
+        let is_caller = from_worker && index == 0;
+        std::thread::spawn(move || {
+            ready.wait();
+            if is_caller {
+                let status = i32::from(UnixStream::connect(&socket).is_err());
+                unsafe { _exit(status) };
+            }
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+        });
+    }
+    ready.wait();
+    if from_worker {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
+    let status = i32::from(UnixStream::connect(socket).is_err());
+    unsafe { _exit(status) };
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let operation = args.get(1).map_or("", String::as_str);
@@ -526,6 +558,8 @@ fn main() {
         ),
         "bind-tcp" => report(std::net::TcpListener::bind(arg(2)).map(drop)),
         "connect-unix" => report(UnixStream::connect(arg(2)).map(drop)),
+        "connect-exit" => connect_exit(arg(2), false),
+        "connect-exit-worker" => connect_exit(arg(2), true),
         "connect-abstract" => {
             use std::os::linux::net::SocketAddrExt;
             let address = std::os::unix::net::SocketAddr::from_abstract_name(arg(2))
