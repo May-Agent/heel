@@ -2522,3 +2522,45 @@ async fn a_setsid_descendant_outliving_its_parent_command_is_served_and_killed_o
     assert!(!after_drop.exists());
     broker_threads_end(std::time::Duration::from_secs(30)).await;
 }
+
+#[tokio::test]
+async fn exiting_immediately_after_unix_connect_reaps_seized_siblings() {
+    let probe = probe();
+    let (_guard, root) = home(&[".ssh/id_ed25519"]);
+    let socket = root.join("scratch/connect-exit.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let socket_arg = socket.to_str().unwrap();
+
+    for (sync_wake_up, rounds) in [(false, 64usize), (true, 16usize)] {
+        let sandbox =
+            start(protected(DenyAll, &root, &probe).broker_sync_wake_up(sync_wake_up)).await;
+        for (mode, count) in [
+            ("connect-exit", rounds),
+            ("connect-exit-worker", rounds / 2),
+        ] {
+            for round in 0..count {
+                let output = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    sandbox
+                        .command(probe.binary.to_str().unwrap())
+                        .args([mode, socket_arg])
+                        .output(),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("{mode} hung on round {round} (broker_sync_wake_up={sync_wake_up})")
+                })
+                .expect("the probe runs");
+                while listener.accept().is_ok() {}
+                assert!(
+                    output.status.success(),
+                    "{mode} failed on round {round} (broker_sync_wake_up={sync_wake_up}): {}",
+                    text(&output)
+                );
+            }
+        }
+        drop(sandbox);
+        broker_threads_end(std::time::Duration::from_secs(30)).await;
+    }
+}

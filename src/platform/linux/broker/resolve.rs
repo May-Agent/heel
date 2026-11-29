@@ -38,23 +38,87 @@ const PROC_SUPER_MAGIC: i64 = 0x9fa0;
 /// across a continued syscall so they cannot mutate the caller's memory or
 /// descriptor table between validation and kernel entry.
 pub(crate) struct FrozenSiblings {
+    tgid: libc::pid_t,
+    had_siblings: bool,
     attached: Vec<(libc::pid_t, libc::c_int)>,
 }
 
 impl FrozenSiblings {
     pub(crate) fn had_siblings(&self) -> bool {
-        !self.attached.is_empty()
+        self.had_siblings
+    }
+}
+
+/// Detach a seized sibling thread, or reap it if it became a ptrace zombie
+/// while held.
+///
+/// On Linux, `PTRACE_DETACH` returns `ESRCH` on an `EXIT_ZOMBIE` tracee
+/// without detaching or reaping it. Leaving a sibling as an un-reaped ptrace
+/// zombie of a live broker worker blocks the thread group's real parent from
+/// reaping the exited process.
+fn reap_or_detach_straggler(tid: libc::pid_t, mut sig: libc::c_int) {
+    // SAFETY: `PTRACE_DETACH` takes integer arguments and detaches a thread
+    // this worker seized, re-delivering any pending signal `sig`.
+    if unsafe { libc::ptrace(libc::PTRACE_DETACH, tid, 0, sig) } == 0 {
+        return;
+    }
+    if io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+        return;
+    }
+    loop {
+        // SAFETY: `PTRACE_INTERRUPT` stops a seized tracee that is still
+        // running; it harmlessly returns `ESRCH` on a dying or zombie tracee.
+        unsafe {
+            libc::ptrace(libc::PTRACE_INTERRUPT, tid, 0, 0);
+        }
+        let mut status: libc::c_int = 0;
+        let waited = loop {
+            // SAFETY: `waitpid` writes one `c_int` for the seized tracee `tid`.
+            let rc = unsafe { libc::waitpid(tid, &raw mut status, libc::__WALL) };
+            if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break rc;
+        };
+        if waited < 0 {
+            // `ECHILD` / `ESRCH` means the tracee is already detached or reaped.
+            break;
+        }
+        if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+            return;
+        }
+        if libc::WIFSTOPPED(status) {
+            let event = (status >> 16) & 0xffff;
+            if event != libc::PTRACE_EVENT_STOP {
+                sig = libc::WSTOPSIG(status);
+            }
+            // SAFETY: `PTRACE_DETACH` takes integer arguments and detaches the
+            // stopped tracee `tid`, re-delivering any pending signal `sig`.
+            if unsafe { libc::ptrace(libc::PTRACE_DETACH, tid, 0, sig) } == 0 {
+                return;
+            }
+            if io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+                return;
+            }
+        }
     }
 }
 
 impl Drop for FrozenSiblings {
     fn drop(&mut self) {
+        // Reap or detach non-leader threads before the thread group leader:
+        // Linux delays reaping a zombie leader (`delay_group_leader`) until
+        // every sub-thread has left the thread group.
+        let mut leader = None;
         for &(tid, sig) in &self.attached {
-            // SAFETY: `PTRACE_DETACH` takes integer arguments and detaches a
-            // thread this worker seized, re-delivering any pending signal `sig`.
-            unsafe {
-                libc::ptrace(libc::PTRACE_DETACH, tid, 0, sig);
+            if tid == self.tgid {
+                leader = Some((tid, sig));
+            } else {
+                reap_or_detach_straggler(tid, sig);
             }
+        }
+        if let Some((tid, sig)) = leader {
+            reap_or_detach_straggler(tid, sig);
         }
     }
 }
@@ -224,10 +288,13 @@ impl<'a> Caller<'a> {
             return Ok(None);
         }
         let status = self.status()?;
+        let had_siblings = status.threads > 1;
         let mut frozen = FrozenSiblings {
+            tgid: status.tgid as libc::pid_t,
+            had_siblings,
             attached: Vec::new(),
         };
-        if status.threads > 1 && !self.seize_siblings(status.tgid, &mut frozen)? {
+        if had_siblings && !self.seize_siblings(status.tgid, &mut frozen)? {
             return Ok(None);
         }
         if !self.is_private_mapping(address, length)? {
@@ -313,6 +380,8 @@ impl<'a> Caller<'a> {
                 let rc = unsafe { libc::ptrace(libc::PTRACE_INTERRUPT, pid, 0, 0) };
                 if rc != 0 {
                     if io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                        reap_or_detach_straggler(pid, 0);
+                        frozen.attached.pop();
                         continue;
                     }
                     return Ok(false);
@@ -338,12 +407,20 @@ impl<'a> Caller<'a> {
                         }
                         break Some(libc::WSTOPSIG(wait_status));
                     }
-                    break None;
+                    if libc::WIFEXITED(wait_status) || libc::WIFSIGNALED(wait_status) {
+                        break None;
+                    }
+                    return Ok(false);
                 };
-                if let Some(sig) = pending_sig
-                    && let Some(last) = frozen.attached.last_mut()
-                {
-                    last.1 = sig;
+                match pending_sig {
+                    Some(sig) => {
+                        if let Some(last) = frozen.attached.last_mut() {
+                            last.1 = sig;
+                        }
+                    }
+                    None => {
+                        frozen.attached.pop();
+                    }
                 }
             }
             if !added_any {
