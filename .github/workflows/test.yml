@@ -26,12 +26,25 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: water-rs/stow@main
 
+      - name: Build
+        run: cargo build --verbose --all-features
+
+      - uses: taiki-e/install-action@nextest
+        if: ${{ !cancelled() }}
+
+      - name: Verify Subreaper and AppArmor restriction on stock Ubuntu 24.04
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: |
+          test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = "1"
+          cargo nextest run --all-features --test subreaper --config-file .devin/nextest.toml --profile ci
+          cargo test --all-features --test subreaper -- --ignored --exact namespace_returns_unprivileged_userns_restricted_under_apparmor
+        env:
+          RUST_LOG: heel=debug,rappct=trace
+
       - name: Allow unprivileged user namespaces on Ubuntu 24.04
         if: runner.os == 'Linux'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-
-      - name: Build
-        run: cargo build --verbose --all-features
 
       - name: Native Windows sandbox launch
         if: runner.os == 'Windows'
@@ -48,8 +61,6 @@ jobs:
       # nextest runs each test in its own process and always runs the whole
       # list, so one failing binary cannot hide the suites that assert what
       # the sandbox denies.
-      - uses: taiki-e/install-action@nextest
-        if: ${{ !cancelled() }}
       - name: Test
         if: ${{ !cancelled() }}
         timeout-minutes: 10

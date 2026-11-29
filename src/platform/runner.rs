@@ -14,10 +14,12 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use crate::command::StdioConfig;
+#[cfg(target_os = "linux")]
+use crate::config::ProcessIsolation;
 use crate::error::{Error, Result};
 #[cfg(target_os = "macos")]
 use crate::grant::Grant;
@@ -39,6 +41,11 @@ const EV_SPAWN_ERR: u8 = 2;
 const EV_EXITED: u8 = 3;
 const EV_ACK: u8 = 4;
 const EV_ERR: u8 = 5;
+#[cfg(target_os = "linux")]
+const EV_ERR_UNSHARE: u8 = 6;
+
+#[cfg(target_os = "linux")]
+const APPARMOR_USERNS_PATH: &str = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
 
 #[expect(
     dead_code,
@@ -164,6 +171,9 @@ pub(crate) struct Runner {
     writer: Mutex<UnixStream>,
     mailbox: Arc<Mailbox>,
     next_id: AtomicU64,
+    shut_down: AtomicBool,
+    #[cfg(target_os = "linux")]
+    isolation: ProcessIsolation,
     #[cfg(target_os = "linux")]
     init_host_pid: u32,
     #[cfg(target_os = "linux")]
@@ -239,14 +249,34 @@ impl Runner {
         Self::from_connected(host_sock, Some(child), Some(staged))
     }
 
-    /// Start a persistent Linux PID-namespace runner (root or nested inside `parent`).
+    /// Start a persistent Linux runner (`Namespace` container or host-namespace
+    /// `Subreaper`), optionally nested inside `parent` in `Namespace` mode.
     #[cfg(target_os = "linux")]
-    pub(crate) fn start_linux(parent: Option<&SandboxHandle>) -> Result<Arc<Self>> {
-        let staged = StagedRunner::create()?;
+    pub(crate) fn start_linux(
+        isolation: ProcessIsolation,
+        parent: Option<&SandboxHandle>,
+    ) -> Result<Arc<Self>> {
+        if isolation == ProcessIsolation::Subreaper && parent.is_some() {
+            return Err(Error::InvalidProfile(
+                "ProcessIsolation::Subreaper cannot be combined with parent(); \
+                 nested containers require ProcessIsolation::Namespace"
+                    .to_owned(),
+            ));
+        }
         if let Some(parent_runner) = parent.and_then(|h| h.runner.as_ref()) {
+            if parent_runner.isolation == ProcessIsolation::Subreaper {
+                return Err(Error::InvalidProfile(
+                    "cannot nest a child sandbox inside a parent running with \
+                     ProcessIsolation::Subreaper; nested containers require \
+                     ProcessIsolation::Namespace"
+                        .to_owned(),
+                ));
+            }
+            let staged = StagedRunner::create()?;
             return parent_runner.spawn_nested_linux_runner(staged);
         }
 
+        let staged = StagedRunner::create()?;
         let (host_sock, child_sock) = UnixStream::pair()?;
         enable_passcred(host_sock.as_raw_fd())?;
         let child_fd = dup_above_stdio(&child_sock)?;
@@ -254,6 +284,9 @@ impl Runner {
         let fd_num = child_fd.as_raw_fd();
 
         let mut cmd = Command::new(staged.path());
+        if isolation == ProcessIsolation::Subreaper {
+            cmd.arg("--subreaper");
+        }
         cmd.arg(fd_num.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -269,11 +302,16 @@ impl Runner {
             });
         }
 
+        let runner_kind = match isolation {
+            ProcessIsolation::Namespace => "Linux namespace runner",
+            ProcessIsolation::Subreaper => "Linux subreaper runner",
+        };
         let mut child = crate::binary::retry_busy(|| cmd.spawn())
-            .map_err(|e| Error::InitFailed(format!("cannot start Linux namespace runner: {e}")))?;
+            .map_err(|e| Error::InitFailed(format!("cannot start {runner_kind}: {e}")))?;
         drop(child_fd);
 
-        let init = match read_linux_handshake(&host_sock) {
+        let expect_proc_fd = isolation == ProcessIsolation::Namespace;
+        let init = match read_linux_handshake(&host_sock, expect_proc_fd) {
             Ok(res) => res,
             Err(err) => {
                 let mut stderr = String::new();
@@ -282,14 +320,27 @@ impl Runner {
                 }
                 let _ = child.kill();
                 let _ = child.wait();
+                if let LinuxHandshakeError::Unshare {
+                    errno: libc::EACCES,
+                    ..
+                } = &err
+                    && apparmor_restricts_unprivileged_userns()
+                {
+                    return Err(Error::UnprivilegedUsernsRestricted);
+                }
+                let detail = stderr.trim();
+                let suffix = if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({detail})")
+                };
                 return Err(Error::InitFailed(format!(
-                    "Linux namespace runner failed: {err} {}",
-                    stderr.trim()
+                    "{runner_kind} failed: {err}{suffix}"
                 )));
             }
         };
 
-        Self::from_connected(host_sock, init, Some(child), Some(staged))
+        Self::from_connected(host_sock, isolation, init, Some(child), Some(staged))
     }
 
     #[cfg(target_os = "linux")]
@@ -320,35 +371,65 @@ impl Runner {
             }
         }
 
-        let init = read_linux_handshake(&host_sock)
+        let init = read_linux_handshake(&host_sock, true)
             .map_err(|e| Error::InitFailed(format!("nested Linux runner handshake failed: {e}")))?;
 
-        Self::from_connected(host_sock, init, None, Some(staged))
+        Self::from_connected(
+            host_sock,
+            ProcessIsolation::Namespace,
+            init,
+            None,
+            Some(staged),
+        )
     }
 
     fn from_connected(
         host_sock: UnixStream,
+        #[cfg(target_os = "linux")] isolation: ProcessIsolation,
         #[cfg(target_os = "linux")] init: LinuxHandshake,
-        outer_child: Option<std::process::Child>,
+        mut outer_child: Option<std::process::Child>,
         staged: Option<StagedRunner>,
     ) -> Result<Arc<Self>> {
-        let reader_sock = host_sock.try_clone()?;
+        let cleanup = |sock: UnixStream, child: &mut Option<std::process::Child>| {
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+            drop(sock);
+            if let Some(mut c) = child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        };
+
+        let reader_sock = match host_sock.try_clone() {
+            Ok(sock) => sock,
+            Err(err) => {
+                cleanup(host_sock, &mut outer_child);
+                return Err(err.into());
+            }
+        };
         let mailbox = Arc::new(Mailbox::default());
         let reader_mailbox = Arc::clone(&mailbox);
 
-        std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("heel-runner-reader".to_owned())
             .spawn(move || reader_loop(reader_sock, &reader_mailbox))
-            .map_err(|e| Error::InitFailed(format!("cannot start runner reader thread: {e}")))?;
+        {
+            cleanup(host_sock, &mut outer_child);
+            return Err(Error::InitFailed(format!(
+                "cannot start runner reader thread: {err}"
+            )));
+        }
 
         Ok(Arc::new(Self {
             writer: Mutex::new(host_sock),
             mailbox,
             next_id: AtomicU64::new(1),
+            shut_down: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            isolation,
             #[cfg(target_os = "linux")]
             init_host_pid: init.pid,
             #[cfg(target_os = "linux")]
-            proc_fd: Some(init.proc_fd),
+            proc_fd: init.proc_fd,
             #[cfg(target_os = "linux")]
             fixed_ids: init.fixed_ids,
             outer_child: Mutex::new(outer_child),
@@ -382,11 +463,46 @@ impl Runner {
         self.staged.as_ref().map(StagedRunner::path)
     }
 
-    /// Translate a `sandbox_pid` inside this Linux container's PID namespace
-    /// subtree into its host PID.
+    /// Whether `pid` is currently alive and belongs to this subreaper runner's
+    /// process tree (the runner itself or any descendant).
+    #[cfg(target_os = "linux")]
+    fn is_in_subreaper_tree(&self, pid: u32) -> bool {
+        let ppid_of = |p: u32| -> Option<u32> {
+            let text = std::fs::read_to_string(format!("/proc/{p}/status")).ok()?;
+            text.lines()
+                .find_map(|line| line.strip_prefix("PPid:"))
+                .and_then(|rest| rest.trim().parse::<u32>().ok())
+        };
+        let Some(mut ppid) = ppid_of(pid) else {
+            return false;
+        };
+        if pid == self.init_host_pid {
+            return true;
+        }
+        let mut steps = 0;
+        while ppid > 1 && steps < 64 {
+            if ppid == self.init_host_pid {
+                return true;
+            }
+            let Some(next_ppid) = ppid_of(ppid) else {
+                break;
+            };
+            ppid = next_ppid;
+            steps += 1;
+        }
+        false
+    }
+
+    /// Translate a `sandbox_pid` inside this Linux sandbox into its host PID.
     #[cfg(target_os = "linux")]
     pub(crate) fn resolve_pid(&self, sandbox_pid: u32) -> Option<u32> {
         use rustix::fs::AtFlags;
+
+        if self.isolation == ProcessIsolation::Subreaper {
+            return self
+                .is_in_subreaper_tree(sandbox_pid)
+                .then_some(sandbox_pid);
+        }
 
         let proc_fd = self.proc_fd.as_ref()?;
         // Fast O(1) existence check inside this container's private `/proc`.
@@ -447,10 +563,13 @@ impl Runner {
         None
     }
 
-    /// Translate a host PID into the PID seen inside this container's PID
-    /// namespace, returning `None` if `host_pid` is outside this subtree.
+    /// Translate a host PID into the PID seen inside this Linux sandbox,
+    /// returning `None` if `host_pid` is outside this runner's process tree.
     #[cfg(target_os = "linux")]
     pub(crate) fn pid_in_sandbox(&self, host_pid: u32) -> Option<u32> {
+        if self.isolation == ProcessIsolation::Subreaper {
+            return self.is_in_subreaper_tree(host_pid).then_some(host_pid);
+        }
         let parse_nspids = |pid: u32| -> Option<Vec<u32>> {
             let text = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
             let line = text.lines().find_map(|l| l.strip_prefix("NSpid:"))?;
@@ -698,8 +817,8 @@ impl Runner {
 
     /// Shut down the persistent runner and reap its outer host process.
     pub(crate) fn shutdown(&self) {
-        if let Ok(writer) = self.writer.lock() {
-            let _ = writer.shutdown(std::net::Shutdown::Both);
+        if self.shut_down.swap(true, Ordering::AcqRel) {
+            return;
         }
         #[cfg(target_os = "linux")]
         let init_pidfd = {
@@ -712,12 +831,34 @@ impl Runner {
                 None
             }
         };
+        if let Ok(writer) = self.writer.lock() {
+            let _ = writer.shutdown(std::net::Shutdown::Both);
+        }
         #[cfg(target_os = "linux")]
-        // Kill PID 1 of the namespace (`init_host_pid`) so the kernel runs
-        // `zap_pid_ns_processes` across the entire namespace subtree.
-        // SAFETY: `init_host_pid` belongs to this runner's namespace init.
-        unsafe {
-            let _ = libc::kill(self.init_host_pid as i32, libc::SIGKILL);
+        match self.isolation {
+            ProcessIsolation::Namespace => {
+                // Kill PID 1 of the namespace (`init_host_pid`) so the kernel runs
+                // `zap_pid_ns_processes` across the entire namespace subtree.
+                // SAFETY: `init_host_pid` belongs to this runner's namespace init.
+                unsafe {
+                    let _ = libc::kill(self.init_host_pid as i32, libc::SIGKILL);
+                }
+            }
+            ProcessIsolation::Subreaper => {
+                // Wait for the subreaper runner to see EOF on its control socket,
+                // freeze/kill/reap every descendant, and exit cleanly before
+                // falling back to SIGKILL on the runner itself.
+                let exited = init_pidfd
+                    .as_ref()
+                    .is_some_and(|pidfd| poll_pidfd_exit(pidfd, 5_000));
+                if !exited {
+                    // SAFETY: runner started its own session/process group (`pgid == pid`).
+                    unsafe {
+                        let _ = libc::kill(-(self.init_host_pid as i32), libc::SIGKILL);
+                        let _ = libc::kill(self.init_host_pid as i32, libc::SIGKILL);
+                    }
+                }
+            }
         }
         if let Some(mut child) = self
             .outer_child
@@ -736,19 +877,10 @@ impl Runner {
             let _ = child.wait();
         }
         #[cfg(target_os = "linux")]
-        if let Some(pidfd) = init_pidfd {
-            let mut pfd = libc::pollfd {
-                fd: pidfd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            loop {
-                // SAFETY: `pfd` is a valid 1-element `pollfd` slice.
-                let rc = unsafe { libc::poll(&raw mut pfd, 1, 5_000) };
-                if rc >= 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                    break;
-                }
-            }
+        if self.isolation == ProcessIsolation::Namespace
+            && let Some(pidfd) = init_pidfd
+        {
+            let _ = poll_pidfd_exit(&pidfd, 5_000);
         }
     }
 }
@@ -1171,14 +1303,73 @@ pub(crate) fn read_cred_pid(sock: &UnixStream) -> io::Result<u32> {
 }
 
 #[cfg(target_os = "linux")]
+fn poll_pidfd_exit(pidfd: &OwnedFd, timeout_ms: i32) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: pidfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.max(0) as u64);
+    loop {
+        let remaining = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_millis()
+            .min(i32::MAX as u128) as i32;
+        // SAFETY: `pfd` is a valid 1-element `pollfd` slice.
+        let rc = unsafe { libc::poll(&raw mut pfd, 1, remaining) };
+        if rc > 0 {
+            return true;
+        }
+        if rc == 0 {
+            return false;
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return false;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn apparmor_restricts_unprivileged_userns() -> bool {
+    std::fs::read_to_string(APPARMOR_USERNS_PATH).is_ok_and(|text| text.trim() == "1")
+}
+
+#[cfg(target_os = "linux")]
+enum LinuxHandshakeError {
+    Unshare { errno: i32, message: String },
+    Io(io::Error),
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Display for LinuxHandshakeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unshare { message, .. } => f.write_str(message),
+            Self::Io(err) => err.fmt(f),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl From<io::Error> for LinuxHandshakeError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+#[cfg(target_os = "linux")]
 struct LinuxHandshake {
     pid: u32,
-    proc_fd: OwnedFd,
+    proc_fd: Option<OwnedFd>,
     fixed_ids: Option<(u32, u32)>,
 }
 
 #[cfg(target_os = "linux")]
-fn read_linux_handshake(sock: &UnixStream) -> io::Result<LinuxHandshake> {
+fn read_linux_handshake(
+    sock: &UnixStream,
+    expect_proc_fd: bool,
+) -> std::result::Result<LinuxHandshake, LinuxHandshakeError> {
     let mut len_bytes = [0u8; 4];
     let mut peer_pid = None;
     let mut proc_fd: Option<OwnedFd> = None;
@@ -1210,13 +1401,14 @@ fn read_linux_handshake(sock: &UnixStream) -> io::Result<LinuxHandshake> {
             if err.raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
-            return Err(err);
+            return Err(err.into());
         }
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "runner closed handshake socket",
-            ));
+            )
+            .into());
         }
         // SAFETY: iterating ancillary messages returned by `recvmsg`.
         unsafe {
@@ -1234,7 +1426,7 @@ fn read_linux_handshake(sock: &UnixStream) -> io::Result<LinuxHandshake> {
                         let ptr = libc::CMSG_DATA(cmsg).cast::<RawFd>();
                         for i in 0..count {
                             let fd = ptr.add(i).read_unaligned();
-                            if proc_fd.is_none() {
+                            if expect_proc_fd && proc_fd.is_none() {
                                 proc_fd = Some(OwnedFd::from_raw_fd(fd));
                             } else {
                                 let _ = libc::close(fd);
@@ -1252,6 +1444,12 @@ fn read_linux_handshake(sock: &UnixStream) -> io::Result<LinuxHandshake> {
     let mut body = vec![0u8; len];
     let mut clone = sock.try_clone()?;
     clone.read_exact(&mut body)?;
+    if body.first() == Some(&EV_ERR_UNSHARE) && body.len() >= 5 {
+        let errno = i32::from_le_bytes(body[1..5].try_into().unwrap_or_default());
+        let message = read_len_str(&body[5..])
+            .unwrap_or_else(|| io::Error::from_raw_os_error(errno).to_string());
+        return Err(LinuxHandshakeError::Unshare { errno, message });
+    }
     parse_handshake_frame(&body)?;
     let fixed_ids = match &body[5..] {
         [] => None,
@@ -1260,16 +1458,16 @@ fn read_linux_handshake(sock: &UnixStream) -> io::Result<LinuxHandshake> {
             u32::from_le_bytes([g0, g1, g2, g3]),
         )),
         _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid runner identity",
-            ));
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidData, "invalid runner identity").into(),
+            );
         }
     };
     let pid = peer_pid
         .ok_or_else(|| io::Error::other("kernel did not supply SCM_CREDENTIALS on handshake"))?;
-    let proc_fd = proc_fd
-        .ok_or_else(|| io::Error::other("runner did not supply private /proc descriptor"))?;
+    if expect_proc_fd && proc_fd.is_none() {
+        return Err(io::Error::other("runner did not supply private /proc descriptor").into());
+    }
     Ok(LinuxHandshake {
         pid,
         proc_fd,

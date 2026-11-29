@@ -7,11 +7,12 @@
 //!   confined `Sandbox` and forks every command of that sandbox so they share a
 //!   single `(target same-sandbox)` credential and inherit live extension
 //!   grants.
-//! - On **Linux**, one instance runs as PID 1 (`init`) of an unprivileged
-//!   `CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNS` container per confined
-//!   `Sandbox` with a private `/proc` mount, spawns nested child PID namespaces
-//!   for child sandboxes, and also serves per-command tree supervision
-//!   (`--supervise`) inside the namespace.
+//! - On **Linux**, one instance runs per confined `Sandbox`, either as PID 1
+//!   (`init`) of an unprivileged `CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNS`
+//!   container with a private `/proc` mount (supporting nested child PID
+//!   namespaces), or in host-namespace `--subreaper` mode using
+//!   `PR_SET_CHILD_SUBREAPER` without creating namespaces; it also serves
+//!   per-command tree supervision (`--supervise` / `--supervise-pty`).
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -49,6 +50,8 @@ const EV_SPAWN_ERR: u8 = 2;
 const EV_EXITED: u8 = 3;
 const EV_ACK: u8 = 4;
 const EV_ERR: u8 = 5;
+#[cfg(target_os = "linux")]
+const EV_ERR_UNSHARE: u8 = 6;
 
 const STDIO_INHERIT: u8 = 0;
 const STDIO_NULL: u8 = 1;
@@ -529,10 +532,6 @@ mod linux_ev {
         }
 
         pub fn wait(&self) -> io::Result<Ready> {
-            self.wait_timeout(-1)
-        }
-
-        pub fn wait_timeout(&self, timeout_ms: c_int) -> io::Result<Ready> {
             let mut fds = [
                 PollFd {
                     fd: self.control_fd,
@@ -547,7 +546,7 @@ mod linux_ev {
             ];
             loop {
                 // SAFETY: `fds` holds 2 initialized `PollFd` entries.
-                let rc = unsafe { poll(fds.as_mut_ptr(), 2, timeout_ms) };
+                let rc = unsafe { poll(fds.as_mut_ptr(), 2, -1) };
                 if rc < 0 {
                     let err = io::Error::last_os_error();
                     if err.raw_os_error() == Some(EINTR) {
@@ -561,23 +560,50 @@ mod linux_ev {
                 }
                 if fds[1].revents & POLLIN != 0 {
                     out.child_signal = true;
-                    // Drain 128-byte `signalfd_siginfo` records.
-                    let mut siginfo = [0u8; 128];
-                    loop {
-                        // SAFETY: `siginfo` is a 128-byte stack buffer matching `signalfd_siginfo`.
-                        let n = unsafe {
-                            read(
-                                self.sig_fd.as_raw_fd(),
-                                siginfo.as_mut_ptr().cast(),
-                                siginfo.len(),
-                            )
-                        };
-                        if n <= 0 {
-                            break;
-                        }
-                    }
+                    self.drain_sigfd();
                 }
                 return Ok(out);
+            }
+        }
+
+        pub fn wait_sigchld_timeout(&self, timeout_ms: c_int) -> io::Result<()> {
+            let mut fd = PollFd {
+                fd: self.sig_fd.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            };
+            loop {
+                // SAFETY: `fd` is a valid 1-element `PollFd` slice.
+                let rc = unsafe { poll(&raw mut fd, 1, timeout_ms) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(EINTR) {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                if fd.revents & POLLIN != 0 {
+                    self.drain_sigfd();
+                }
+                return Ok(());
+            }
+        }
+
+        fn drain_sigfd(&self) {
+            // Drain 128-byte `signalfd_siginfo` records.
+            let mut siginfo = [0u8; 128];
+            loop {
+                // SAFETY: `siginfo` is a 128-byte stack buffer matching `signalfd_siginfo`.
+                let n = unsafe {
+                    read(
+                        self.sig_fd.as_raw_fd(),
+                        siginfo.as_mut_ptr().cast(),
+                        siginfo.len(),
+                    )
+                };
+                if n <= 0 {
+                    break;
+                }
             }
         }
     }
@@ -1072,11 +1098,17 @@ mod linux_ns {
         Ok(OwnedFd::from(file))
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum RunnerMode {
+        Namespace,
+        Subreaper,
+    }
+
     pub fn send_handshake_with_proc(control: &UnixStream, proc_fd: RawFd) -> io::Result<()> {
         let mut payload = Vec::with_capacity(13);
         payload.push(EV_ACK);
         payload.extend_from_slice(&1u32.to_le_bytes());
-        if let Some((uid, gid)) = fixed_ids() {
+        if let Some((uid, gid)) = fixed_ids(false) {
             payload.extend_from_slice(&uid.to_le_bytes());
             payload.extend_from_slice(&gid.to_le_bytes());
         }
@@ -1130,13 +1162,36 @@ mod linux_ns {
         Ok(())
     }
 
-    /// Called in the single-threaded runner, after mounting its private procfs.
-    /// The root runner maps exactly one UID and GID, and nested runners keep
-    /// that user namespace. Confined children inherit these credentials and
-    /// cannot change namespaces or acquire set-ID credentials on exec. The
-    /// single-entry maps also prevent `setfsuid` and `setfsgid` from selecting
-    /// any other ID. So a matching reset stays a no-op in every descendant.
-    fn fixed_ids() -> Option<(u32, u32)> {
+    pub fn send_handshake_subreaper(control: &mut UnixStream) -> io::Result<()> {
+        let mut payload = Vec::with_capacity(13);
+        payload.push(EV_ACK);
+        // SAFETY: `getpid` has no preconditions.
+        let pid = unsafe { getpid() as u32 };
+        payload.extend_from_slice(&pid.to_le_bytes());
+        if let Some((uid, gid)) = fixed_ids(true) {
+            payload.extend_from_slice(&uid.to_le_bytes());
+            payload.extend_from_slice(&gid.to_le_bytes());
+        }
+        send_frame(control, &payload)
+    }
+
+    /// Called in the single-threaded runner to verify that confined children
+    /// cannot change credentials, so glibc's `POSIX_SPAWN_RESETIDS` calls
+    /// (`setresuid(-1, uid, -1)` / `setresgid(-1, gid, -1)`) stay no-ops.
+    ///
+    /// In namespace mode (`require_unprivileged_caps == false`), the root
+    /// runner maps exactly one UID and GID and nested runners keep that user
+    /// namespace, preventing `setfsuid`/`setfsgid` from selecting any other ID.
+    /// In subreaper mode (`require_unprivileged_caps == true`), the runner
+    /// additionally verifies that `CapPrm` has neither `CAP_SETUID` nor
+    /// `CAP_SETGID`; combined with `PR_SET_NO_NEW_PRIVS` and baseline seccomp
+    /// blocking namespace creation and ID setters in every confined child, a
+    /// matching reset stays a no-op in every descendant.
+    fn fixed_ids(require_unprivileged_caps: bool) -> Option<(u32, u32)> {
+        /// `<linux/capability.h>` capability bit positions.
+        const CAP_SETGID: u32 = 6;
+        const CAP_SETUID: u32 = 7;
+
         // SAFETY: `getuid` and `getgid` are pure queries with no preconditions.
         let (uid, gid) = unsafe { (getuid(), getgid()) };
         let status = std::fs::read_to_string("/proc/self/status").ok()?;
@@ -1159,6 +1214,15 @@ mod linux_ns {
         };
         matches("Uid:", uid, "/proc/sys/kernel/overflowuid")?;
         matches("Gid:", gid, "/proc/sys/kernel/overflowgid")?;
+        if require_unprivileged_caps {
+            let cap_prm = status
+                .lines()
+                .find_map(|line| line.strip_prefix("CapPrm:"))
+                .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())?;
+            if cap_prm & ((1u64 << CAP_SETUID) | (1u64 << CAP_SETGID)) != 0 {
+                return None;
+            }
+        }
         Some((uid, gid))
     }
 
@@ -1166,13 +1230,17 @@ mod linux_ns {
         // SAFETY: `getuid` and `getgid` are pure queries with no preconditions.
         let (uid, gid) = unsafe { (getuid(), getgid()) };
 
+        // SAFETY: single-threaded process unsharing user, mount and PID namespaces.
+        if unsafe { unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID) } != 0 {
+            let err = io::Error::last_os_error();
+            let mut msg = vec![EV_ERR_UNSHARE];
+            msg.extend_from_slice(&err.raw_os_error().unwrap_or(0).to_le_bytes());
+            push_str(&mut msg, &err.to_string());
+            let _ = send_frame(&mut control, &msg);
+            return ExitCode::FAILURE;
+        }
+
         let setup: io::Result<c_int> = (|| {
-            // SAFETY: single-threaded process unsharing user, mount and PID namespaces.
-            unsafe {
-                if unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-            }
             std::fs::write("/proc/self/setgroups", "deny\n")?;
             std::fs::write("/proc/self/uid_map", format!("{uid} {uid} 1\n"))?;
             std::fs::write("/proc/self/gid_map", format!("{gid} {gid} 1\n"))?;
@@ -1223,7 +1291,7 @@ mod linux_ns {
                     return ExitCode::FAILURE;
                 }
                 drop(proc_fd);
-                serve(control, original_mask, watcher)
+                serve(control, original_mask, watcher, RunnerMode::Namespace)
             }
             Ok(init_pid) => {
                 drop(control);
@@ -1240,6 +1308,134 @@ mod linux_ns {
                 }
                 ExitCode::SUCCESS
             }
+        }
+    }
+
+    pub fn bootstrap_subreaper(mut control: UnixStream) -> ExitCode {
+        let setup: io::Result<()> = (|| {
+            // SAFETY: single-threaded runner detaching any controlling terminal,
+            // starting its own session/process group, marking itself a child
+            // subreaper so orphaned descendants reparent here instead of host
+            // PID 1, and keeping itself dumpable.
+            unsafe {
+                if setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                if prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let _ = prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
+            }
+            Ok(())
+        })();
+        if let Err(err) = setup {
+            let mut msg = vec![EV_ERR];
+            push_str(&mut msg, &format!("subreaper runner init failed: {err}"));
+            let _ = send_frame(&mut control, &msg);
+            return ExitCode::FAILURE;
+        }
+        let (original_mask, watcher) = match init_serve_watcher(&control) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let mut msg = vec![EV_ERR];
+                push_str(&mut msg, &format!("runner watcher init failed: {err}"));
+                let _ = send_frame(&mut control, &msg);
+                return ExitCode::FAILURE;
+            }
+        };
+        if send_handshake_subreaper(&mut control).is_err() {
+            return ExitCode::FAILURE;
+        }
+        serve(control, original_mask, watcher, RunnerMode::Subreaper)
+    }
+
+    pub fn kill_subreaper_tree(
+        own: u32,
+        children: &mut HashMap<u32, Child>,
+        watcher: &Watcher,
+        reap_timeout: Duration,
+    ) {
+        let direct_pids: Vec<u32> = children.keys().copied().collect();
+        children.clear();
+
+        let mut frozen: BTreeMap<u32, OwnedFd> = BTreeMap::new();
+        loop {
+            let mut added = false;
+            for (pid, state, _) in linux_tree::descendants_of(own) {
+                if state == 'Z' || frozen.contains_key(&pid) {
+                    continue;
+                }
+                let Some(pfd) = linux_tree::pidfd_open_checked(pid) else {
+                    continue;
+                };
+                if !linux_tree::descendants_of(own)
+                    .iter()
+                    .any(|(p, _, _)| *p == pid)
+                {
+                    continue;
+                }
+                let _ = linux_tree::pidfd_sig(&pfd, SIGSTOP);
+                frozen.insert(pid, pfd);
+                added = true;
+            }
+            if !added {
+                break;
+            }
+        }
+
+        for pfd in frozen.values() {
+            let _ = linux_tree::pidfd_sig(pfd, SIGKILL);
+        }
+        for pid in direct_pids {
+            // SAFETY: each direct child runs in its own process group (`pgid == pid`).
+            unsafe {
+                let _ = kill(-(pid as c_int), SIGKILL);
+            }
+        }
+
+        let deadline = Instant::now() + reap_timeout;
+        loop {
+            loop {
+                let mut st: c_int = 0;
+                // SAFETY: reaping any exited child of this subreaper.
+                let w = unsafe { waitpid(-1, &raw mut st, WNOHANG) };
+                if w <= 0 {
+                    break;
+                }
+                frozen.remove(&(w as u32));
+            }
+            let remaining = linux_tree::descendants_of(own);
+            if remaining.is_empty() {
+                break;
+            }
+            let mut newly_killed = false;
+            for (pid, state, _) in &remaining {
+                if *state == 'Z' || frozen.contains_key(pid) {
+                    continue;
+                }
+                if let Some(pfd) = linux_tree::pidfd_open_checked(*pid)
+                    && linux_tree::descendants_of(own)
+                        .iter()
+                        .any(|(p, _, _)| p == pid)
+                {
+                    let _ = linux_tree::pidfd_sig(&pfd, SIGSTOP);
+                    let _ = linux_tree::pidfd_sig(&pfd, SIGKILL);
+                    frozen.insert(*pid, pfd);
+                    newly_killed = true;
+                }
+            }
+            if newly_killed {
+                continue;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let rem_ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .min(50) as c_int;
+            let _ = watcher.wait_sigchld_timeout(rem_ms.max(1));
         }
     }
 
@@ -1309,7 +1505,7 @@ mod linux_ns {
                 unsafe { _exit(1) };
             }
             drop(proc_fd);
-            let code = serve(control, nested_mask, watcher);
+            let code = serve(control, nested_mask, watcher, RunnerMode::Namespace);
             // SAFETY: exiting nested PID 1 cleanly.
             unsafe { _exit(i32::from(code == ExitCode::FAILURE)) };
         }
@@ -1332,7 +1528,97 @@ mod linux_ns {
 }
 
 #[cfg(target_os = "linux")]
+mod linux_tree {
+    use super::*;
+
+    pub fn proc_stat(pid: u32) -> Option<(char, u32, String)> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let open = stat.find('(')?;
+        let close = stat.rfind(')')?;
+        let name = stat[open + 1..close].to_owned();
+        let rest = stat.get(close + 2..)?;
+        let mut fields = rest.split_whitespace();
+        let state = fields.next()?.chars().next()?;
+        let ppid: u32 = fields.next()?.parse().ok()?;
+        Some((state, ppid, name))
+    }
+
+    pub fn descendants_of(own: u32) -> Vec<(u32, char, String)> {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            if pid == own {
+                continue;
+            }
+            if let Some((state, ppid, name)) = proc_stat(pid) {
+                rows.push((pid, state, ppid, name));
+            }
+        }
+        let mut tree = BTreeSet::new();
+        tree.insert(own);
+        loop {
+            let before = tree.len();
+            for &(pid, _, ppid, _) in &rows {
+                if tree.contains(&ppid) {
+                    tree.insert(pid);
+                }
+            }
+            if tree.len() == before {
+                break;
+            }
+        }
+        rows.into_iter()
+            .filter(|(pid, _, _, _)| *pid != own && tree.contains(pid))
+            .map(|(pid, state, _, name)| (pid, state, name))
+            .collect()
+    }
+
+    pub fn pidfd_open_checked(pid: u32) -> Option<OwnedFd> {
+        // SAFETY: `SYS_pidfd_open` takes `(pid, flags)` by value.
+        let raw = unsafe { syscall(linux_ns::SYS_PIDFD_OPEN, pid as c_int, 0 as c_uint) };
+        if raw < 0 {
+            return None;
+        }
+        // SAFETY: `raw` is a fresh pidfd owned by this process.
+        Some(unsafe { OwnedFd::from_raw_fd(raw as RawFd) })
+    }
+
+    pub fn pidfd_sig(fd: &OwnedFd, sig: c_int) -> io::Result<()> {
+        // SAFETY: `SYS_pidfd_send_signal` with null `siginfo_t` and flags 0 is valid.
+        let rc = unsafe {
+            syscall(
+                linux_ns::SYS_PIDFD_SEND_SIGNAL,
+                fd.as_raw_fd(),
+                sig,
+                std::ptr::null::<c_void>(),
+                0 as c_uint,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ESRCH) {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 mod supervise_mode {
+    use super::linux_tree::{descendants_of, pidfd_open_checked, pidfd_sig};
     use super::*;
 
     fn json_escape(s: &str) -> String {
@@ -1374,86 +1660,6 @@ mod supervise_mode {
         stream.write_all(json.as_bytes())?;
         stream.write_all(b"\n")?;
         stream.flush()
-    }
-
-    fn proc_stat(pid: u32) -> Option<(char, u32, String)> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let open = stat.find('(')?;
-        let close = stat.rfind(')')?;
-        let name = stat[open + 1..close].to_owned();
-        let rest = stat.get(close + 2..)?;
-        let mut fields = rest.split_whitespace();
-        let state = fields.next()?.chars().next()?;
-        let ppid: u32 = fields.next()?.parse().ok()?;
-        Some((state, ppid, name))
-    }
-
-    fn descendants_of(own: u32) -> Vec<(u32, char, String)> {
-        let Ok(entries) = std::fs::read_dir("/proc") else {
-            return Vec::new();
-        };
-        let mut rows = Vec::new();
-        for entry in entries.flatten() {
-            let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
-                continue;
-            };
-            if pid == own {
-                continue;
-            }
-            if let Some((state, ppid, name)) = proc_stat(pid) {
-                rows.push((pid, state, ppid, name));
-            }
-        }
-        let mut tree = BTreeSet::new();
-        tree.insert(own);
-        loop {
-            let before = tree.len();
-            for &(pid, _, ppid, _) in &rows {
-                if tree.contains(&ppid) {
-                    tree.insert(pid);
-                }
-            }
-            if tree.len() == before {
-                break;
-            }
-        }
-        rows.into_iter()
-            .filter(|(pid, _, _, _)| *pid != own && tree.contains(pid))
-            .map(|(pid, state, _, name)| (pid, state, name))
-            .collect()
-    }
-
-    fn pidfd_open_checked(pid: u32) -> Option<OwnedFd> {
-        // SAFETY: `SYS_pidfd_open` takes `(pid, flags)` by value.
-        let raw = unsafe { syscall(linux_ns::SYS_PIDFD_OPEN, pid as c_int, 0 as c_uint) };
-        if raw < 0 {
-            return None;
-        }
-        // SAFETY: `raw` is a fresh pidfd owned by this process.
-        Some(unsafe { OwnedFd::from_raw_fd(raw as RawFd) })
-    }
-
-    fn pidfd_sig(fd: &OwnedFd, sig: c_int) -> io::Result<()> {
-        // SAFETY: `SYS_pidfd_send_signal` with null `siginfo_t` and flags 0 is valid.
-        let rc = unsafe {
-            syscall(
-                linux_ns::SYS_PIDFD_SEND_SIGNAL,
-                fd.as_raw_fd(),
-                sig,
-                std::ptr::null::<c_void>(),
-                0 as c_uint,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(ESRCH) {
-                Ok(())
-            } else {
-                Err(err)
-            }
-        }
     }
 
     fn kill_tree(
@@ -1520,7 +1726,7 @@ mod supervise_mode {
                 .saturating_duration_since(now)
                 .as_millis()
                 .min(50) as c_int;
-            let _ = watcher.wait_timeout(rem_ms.max(1));
+            let _ = watcher.wait_sigchld_timeout(rem_ms.max(1));
         }
     }
 
@@ -2099,7 +2305,12 @@ fn init_serve_watcher(control: &UnixStream) -> io::Result<(SigSet, Watcher)> {
     Ok((original_mask, watcher))
 }
 
-fn serve(mut control: UnixStream, original_mask: SigSet, watcher: Watcher) -> ExitCode {
+fn serve(
+    mut control: UnixStream,
+    original_mask: SigSet,
+    watcher: Watcher,
+    #[cfg(target_os = "linux")] mode: linux_ns::RunnerMode,
+) -> ExitCode {
     let mut children: HashMap<u32, Child> = HashMap::new();
     #[cfg(target_os = "macos")]
     let mut extensions: HashMap<String, i64> = HashMap::new();
@@ -2188,6 +2399,16 @@ fn serve(mut control: UnixStream, original_mask: SigSet, watcher: Watcher) -> Ex
                 #[cfg(target_os = "linux")]
                 OP_SPAWN_CHILD_RUNNER => (|| -> io::Result<()> {
                     let req_id = cur.u64()?;
+                    if mode == linux_ns::RunnerMode::Subreaper {
+                        drop(fds);
+                        let mut reply = vec![EV_ERR];
+                        reply.extend_from_slice(&req_id.to_le_bytes());
+                        push_str(
+                            &mut reply,
+                            "nested child runners are not supported in subreaper mode",
+                        );
+                        return send_frame(&mut control, &reply);
+                    }
                     let mut iter = fds.into_iter();
                     let child_sock = iter.next().ok_or_else(|| {
                         io::Error::new(io::ErrorKind::InvalidData, "missing child runner socket")
@@ -2218,6 +2439,14 @@ fn serve(mut control: UnixStream, original_mask: SigSet, watcher: Watcher) -> Ex
         }
     }
 
+    #[cfg(target_os = "linux")]
+    if mode == linux_ns::RunnerMode::Subreaper {
+        // SAFETY: `getpid` has no preconditions.
+        let own = unsafe { getpid() as u32 };
+        linux_ns::kill_subreaper_tree(own, &mut children, &watcher, Duration::from_secs(4));
+        return ExitCode::SUCCESS;
+    }
+
     kill_all_remaining(&mut children);
     ExitCode::SUCCESS
 }
@@ -2236,6 +2465,16 @@ fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
     if first == "--supervise-pty" {
         return supervise_mode::run(args, true);
+    }
+    #[cfg(target_os = "linux")]
+    if first == "--subreaper" {
+        let Some(raw_fd) = args.next().and_then(|s| s.parse::<RawFd>().ok()) else {
+            return ExitCode::FAILURE;
+        };
+        let _ = set_cloexec_nonblock(raw_fd, false);
+        // SAFETY: `raw_fd` is the control socket descriptor passed on the command line.
+        let control = unsafe { UnixStream::from_raw_fd(raw_fd) };
+        return linux_ns::bootstrap_subreaper(control);
     }
 
     let Ok(raw_fd) = first.parse::<RawFd>() else {

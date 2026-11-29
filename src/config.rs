@@ -316,6 +316,31 @@ impl Default for InodePool {
     }
 }
 
+/// How the Linux backend isolates and tears down a sandbox's process tree.
+///
+/// Ignored on macOS and Windows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProcessIsolation {
+    /// Persistent Linux `CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID` container
+    /// with a private `/proc` mount, nested child sandbox support via
+    /// `SandboxConfigBuilder::parent`, and kernel `zap_pid_ns_processes`
+    /// teardown.
+    #[default]
+    Namespace,
+    /// Persistent host-namespace runner using `PR_SET_CHILD_SUBREAPER` and
+    /// per-sandbox session/process-group teardown without creating user, mount,
+    /// or PID namespaces.
+    ///
+    /// Keeps full Landlock, Seccomp, `seccomp_unotify` broker, network proxy,
+    /// environment scrubbing, credential-reset support, live grants, and
+    /// per-command PTY isolation, so sandboxes can run on hosts where
+    /// unprivileged user namespaces are restricted (such as Ubuntu 24.04 with
+    /// `kernel.apparmor_restrict_unprivileged_userns=1`).
+    ///
+    /// Cannot be combined with `SandboxConfigBuilder::parent`.
+    Subreaper,
+}
+
 /// Sandbox configuration without the network policy.
 ///
 /// The policy is generic over the sandbox type, so it is split out before the
@@ -338,6 +363,7 @@ pub struct SandboxConfigData {
     write_denylist: Option<WriteDenylist>,
     inode_pool: InodePool,
     broker_sync_wake_up: bool,
+    process_isolation: ProcessIsolation,
     env_passthrough: Vec<String>,
     limits: ResourceLimits,
     priority: ProcessPriority,
@@ -482,6 +508,13 @@ impl SandboxConfigData {
     /// calling task's CPU.
     pub fn broker_sync_wake_up(&self) -> bool {
         self.broker_sync_wake_up
+    }
+
+    /// How the Linux backend isolates and tears down the sandbox's process tree.
+    ///
+    /// Ignored on macOS and Windows.
+    pub fn process_isolation(&self) -> ProcessIsolation {
+        self.process_isolation
     }
 
     /// Fail when a platform backend cannot enforce what the configuration asks
@@ -732,6 +765,7 @@ impl Default for SandboxConfigBuilder<DenyAll> {
                 write_denylist: None,
                 inode_pool: InodePool::default(),
                 broker_sync_wake_up: true,
+                process_isolation: ProcessIsolation::default(),
                 env_passthrough: Vec::new(),
                 limits: ResourceLimits::default(),
                 priority: ProcessPriority::default(),
@@ -908,6 +942,19 @@ impl<N: NetworkPolicy, I> SandboxConfigBuilder<N, I> {
         self
     }
 
+    /// Choose how the Linux backend isolates and tears down the sandbox's
+    /// process tree. Ignored on macOS and Windows.
+    ///
+    /// Defaults to [`ProcessIsolation::Namespace`]. Selecting
+    /// [`ProcessIsolation::Subreaper`] keeps Landlock, Seccomp, the broker,
+    /// the network proxy, credential resets, live grants, and PTY support
+    /// without calling `unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID)`,
+    /// and cannot be combined with `parent(...)`.
+    pub fn process_isolation(mut self, isolation: ProcessIsolation) -> Self {
+        self.data.process_isolation = isolation;
+        self
+    }
+
     /// Make the whole filesystem writable (permissive mode).
     ///
     /// Not supported on Windows: building a sandbox fails with
@@ -981,7 +1028,9 @@ impl<N: NetworkPolicy, I> SandboxConfigBuilder<N, I> {
     /// Processes in `parent` see and may signal processes in this child
     /// sandbox, while processes in this child sandbox cannot see or signal
     /// `parent` or sibling sandboxes, and terminating `parent` tears down this
-    /// child container in the kernel. On macOS, where Seatbelt forbids nested
+    /// child container in the kernel. Requires [`ProcessIsolation::Namespace`]
+    /// on both parent and child; combining with [`ProcessIsolation::Subreaper`]
+    /// fails at sandbox construction. On macOS, where Seatbelt forbids nested
     /// `sandbox_apply`, this sandbox runs as an isolated sibling profile.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn parent(mut self, parent: crate::platform::runner::SandboxHandle) -> Self {
@@ -1196,5 +1245,20 @@ mod tests {
         let first = SandboxConfig::new();
         let second = SandboxConfig::new();
         assert_ne!(first.data().working_dir(), second.data().working_dir());
+    }
+
+    #[test]
+    fn process_isolation_defaults_to_namespace_and_can_be_configured() {
+        assert_eq!(
+            SandboxConfig::new().data().process_isolation(),
+            ProcessIsolation::Namespace
+        );
+        let subreaper = SandboxConfig::builder()
+            .process_isolation(ProcessIsolation::Subreaper)
+            .build();
+        assert_eq!(
+            subreaper.data().process_isolation(),
+            ProcessIsolation::Subreaper
+        );
     }
 }

@@ -75,6 +75,23 @@ pub enum Error {
     #[error("seccomp user notification is unavailable on this host: {0}")]
     SeccompNotifyUnavailable(io::Error),
 
+    /// AppArmor's `kernel.apparmor_restrict_unprivileged_userns` forbids
+    /// creating the unprivileged user namespace that
+    /// [`ProcessIsolation::Namespace`](crate::ProcessIsolation::Namespace)
+    /// relies on.
+    ///
+    /// Either allow unprivileged user namespaces on the host (for example via
+    /// an AppArmor profile or
+    /// `sysctl kernel.apparmor_restrict_unprivileged_userns=0`), or configure
+    /// [`ProcessIsolation::Subreaper`](crate::ProcessIsolation::Subreaper) when
+    /// PID/mount namespace isolation and nested child sandboxes are not needed.
+    #[error(
+        "unprivileged user namespaces are restricted by AppArmor \
+         (kernel.apparmor_restrict_unprivileged_userns=1); allow unprivileged \
+         user namespaces or use ProcessIsolation::Subreaper"
+    )]
+    UnprivilegedUsernsRestricted,
+
     /// The kernel accepted the request but would not enforce the sandbox.
     #[error("sandbox not enforced: {0}")]
     NotEnforced(String),
