@@ -236,6 +236,23 @@ impl Segment {
     }
 }
 
+/// Strip `anchor` from `path` on a `/` component boundary.
+#[cfg(target_os = "linux")]
+fn strip_anchor_bytes<'a>(path: &'a [u8], mut anchor: &[u8]) -> Option<&'a [u8]> {
+    while anchor.len() > 1 && anchor.ends_with(b"/") {
+        anchor = &anchor[..anchor.len() - 1];
+    }
+    if anchor == b"/" {
+        return path.strip_prefix(b"/");
+    }
+    let rest = path.strip_prefix(anchor)?;
+    if rest.is_empty() {
+        Some(rest)
+    } else {
+        rest.strip_prefix(b"/")
+    }
+}
+
 /// Whether `text` matches `glob`, in which `*` stands for any run of bytes.
 #[cfg(target_os = "linux")]
 fn glob_matches(glob: &[u8], text: &[u8]) -> bool {
@@ -373,22 +390,50 @@ impl Pattern {
 
     #[cfg(target_os = "linux")]
     fn matches_with(&self, path: &Path, tree: bool) -> bool {
+        let path_bytes = path.as_os_str().as_encoded_bytes();
         let relative = match &self.anchor {
-            Some(anchor) => match path.strip_prefix(anchor) {
-                Ok(relative) => relative,
-                Err(_) => return false,
-            },
-            None => path,
+            Some(anchor) => {
+                match strip_anchor_bytes(path_bytes, anchor.as_os_str().as_encoded_bytes()) {
+                    Some(relative) => relative,
+                    None => return false,
+                }
+            }
+            None => path_bytes,
         };
-        let names: Vec<&[u8]> = relative
-            .components()
-            .filter_map(|component| match component {
-                std::path::Component::Normal(name) => Some(name.as_encoded_bytes()),
-                _ => None,
-            })
-            .collect();
+        // Fast reject on raw bytes before collecting path components: any
+        // fixed literal segment must appear as a component in `relative`.
+        if let Some(required) = self.segments.iter().find_map(|segment| match segment {
+            Segment::Name(name) => Some(name.as_bytes()),
+            Segment::Glob(_) | Segment::Any => None,
+        }) && !relative.split(|&b| b == b'/').any(|part| part == required)
+        {
+            return false;
+        }
+        let mut stack: [&[u8]; 32] = [&[]; 32];
+        let mut count = 0;
+        let mut overflow: Option<Vec<&[u8]>> = None;
+        for part in relative
+            .split(|&b| b == b'/')
+            .filter(|part| !part.is_empty() && *part != b".")
+        {
+            if let Some(vec) = &mut overflow {
+                vec.push(part);
+            } else if count < stack.len() {
+                stack[count] = part;
+                count += 1;
+            } else {
+                let mut vec = Vec::with_capacity(64);
+                vec.extend_from_slice(&stack);
+                vec.push(part);
+                overflow = Some(vec);
+            }
+        }
+        let names: &[&[u8]] = match &overflow {
+            Some(vec) => vec.as_slice(),
+            None => &stack[..count],
+        };
         if self.anchor.is_some() {
-            return Self::match_names(&self.segments, &names, tree);
+            return Self::match_names(&self.segments, names, tree);
         }
         (0..=names.len()).any(|start| Self::match_names(&self.segments, &names[start..], tree))
     }
@@ -718,5 +763,35 @@ mod tests {
             "the home directory itself is never guarded"
         );
         assert!(resolved.patterns.contains(&Pattern::anywhere(".git/hooks")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pattern_matching_handles_anchors_wildcards_and_deep_paths() {
+        let home_pat = Pattern::at(
+            PathBuf::from("/home/user"),
+            ".local/lib/python*/site-packages",
+        );
+        assert!(home_pat.matches(Path::new(
+            "/home/user/.local/lib/python3.12/site-packages/usercustomize.py"
+        )));
+        assert!(!home_pat.matches(Path::new(
+            "/home/user2/.local/lib/python3.12/site-packages/usercustomize.py"
+        )));
+        assert!(!home_pat.matches(Path::new("/tmp/build/out.o")));
+
+        let git_mod = Pattern::anywhere(".git/modules/**/hooks");
+        assert!(git_mod.matches(Path::new("/a/b/.git/modules/x/y/hooks/pre-commit")));
+        assert!(git_mod.matches_exactly(Path::new("/a/b/.git/modules/x/hooks")));
+        assert!(!git_mod.matches_exactly(Path::new("/a/b/.git/modules/x/hooks/pre-commit")));
+        assert!(!git_mod.matches(Path::new("/a/b/notgit/modules/x/hooks")));
+
+        // More than 32 path components exercises the heap overflow path.
+        let mut deep = PathBuf::from("/");
+        for i in 0..40 {
+            deep.push(format!("d{i}"));
+        }
+        deep.push(".git/modules/sub/hooks/post-checkout");
+        assert!(git_mod.matches(&deep));
     }
 }

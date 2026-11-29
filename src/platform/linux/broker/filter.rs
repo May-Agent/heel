@@ -152,10 +152,66 @@ fn table() -> Vec<(i64, Syscall)> {
 
 /// The brokered call with syscall number `nr`.
 pub(crate) fn classify(nr: i32) -> Option<Syscall> {
-    table()
-        .into_iter()
-        .find(|&(number, _)| number == i64::from(nr))
-        .map(|(_, syscall)| syscall)
+    use Syscall as S;
+    Some(match i64::from(nr) {
+        libc::SYS_openat => S::Openat,
+        libc::SYS_openat2 => S::Openat2,
+        libc::SYS_mkdirat => S::Mkdirat,
+        libc::SYS_mknodat => S::Mknodat,
+        libc::SYS_symlinkat => S::Symlinkat,
+        libc::SYS_linkat => S::Linkat,
+        libc::SYS_renameat => S::Renameat,
+        libc::SYS_renameat2 => S::Renameat2,
+        libc::SYS_unlinkat => S::Unlinkat,
+        libc::SYS_truncate => S::Truncate,
+        libc::SYS_fchmod => S::Fchmod,
+        libc::SYS_fchmodat => S::Fchmodat,
+        SYS_FCHMODAT2 => S::Fchmodat2,
+        libc::SYS_fchown => S::Fchown,
+        libc::SYS_fchownat => S::Fchownat,
+        libc::SYS_setxattr => S::Setxattr,
+        libc::SYS_lsetxattr => S::Lsetxattr,
+        libc::SYS_fsetxattr => S::Fsetxattr,
+        libc::SYS_removexattr => S::Removexattr,
+        libc::SYS_lremovexattr => S::Lremovexattr,
+        libc::SYS_fremovexattr => S::Fremovexattr,
+        SYS_SETXATTRAT => S::Setxattrat,
+        SYS_REMOVEXATTRAT => S::Removexattrat,
+        libc::SYS_utimensat => S::Utimensat,
+        libc::SYS_connect => S::Connect,
+        libc::SYS_bind => S::Bind,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_open => S::Open,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_creat => S::Creat,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_mkdir => S::Mkdir,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_mknod => S::Mknod,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_symlink => S::Symlink,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_link => S::Link,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_rename => S::Rename,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_unlink => S::Unlink,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_rmdir => S::Rmdir,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_chmod => S::Chmod,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_chown => S::Chown,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_lchown => S::Lchown,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_utime => S::Utime,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_utimes => S::Utimes,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_futimesat => S::Futimesat,
+        _ => return None,
+    })
 }
 
 /// What the program does with one syscall number.
@@ -461,6 +517,21 @@ mod tests {
         );
         for number in [libc::SYS_openat, libc::SYS_bind, libc::SYS_unlinkat] {
             assert_eq!(verdict(&program, number, [0; 6]), libc::SECCOMP_RET_ALLOW);
+        }
+    }
+
+    #[test]
+    fn classify_matches_table() {
+        for (number, syscall) in table() {
+            assert_eq!(classify(number as i32), Some(syscall), "syscall {number}");
+        }
+        for number in [
+            libc::SYS_read,
+            libc::SYS_write,
+            libc::SYS_close,
+            libc::SYS_execve,
+        ] {
+            assert_eq!(classify(number as i32), None);
         }
     }
 

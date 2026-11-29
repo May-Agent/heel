@@ -18,14 +18,15 @@
 use std::cell::OnceCell;
 use std::ffi::OsStr;
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, ResolveFlags};
 
-use super::notify::{self, Listener};
-use super::table;
+use super::notify::{self, Listener, PathBytes};
+use super::table::{self, StackPath};
 
 /// `AT_FDCWD`.
 pub(crate) const AT_FDCWD: i32 = -100;
@@ -72,19 +73,83 @@ pub(crate) struct Status {
     pub threads: u32,
 }
 
-fn read_status(tid: u32) -> io::Result<Status> {
-    let text = std::fs::read_to_string(format!("/proc/{tid}/status"))?;
-    let field = |name: &str, radix: u32| {
-        text.lines()
-            .find_map(|line| line.strip_prefix(name))
-            .and_then(|value| u32::from_str_radix(value.trim(), radix).ok())
-            .ok_or_else(|| io::Error::other(format!("no {name} in /proc/{tid}/status")))
+fn parse_ascii_u32(bytes: &[u8], radix: u32) -> Option<u32> {
+    let text = std::str::from_utf8(bytes).ok()?.trim();
+    u32::from_str_radix(text, radix).ok()
+}
+
+fn parse_status(bytes: &[u8], complete: bool) -> Option<Status> {
+    // Unless EOF was reached, stop at the last newline so a truncated value at
+    // the end of the buffer (such as `Threads:\t1` cut off from `12`) is never
+    // mistaken for a complete field.
+    let scan = if complete {
+        bytes
+    } else {
+        let end = bytes.iter().rposition(|&b| b == b'\n')?;
+        &bytes[..end]
     };
-    Ok(Status {
-        tgid: field("Tgid:", 10)?,
-        umask: field("Umask:", 8)?,
-        threads: field("Threads:", 10)?,
-    })
+    let mut tgid = None;
+    let mut umask = None;
+    let mut threads = None;
+    for line in scan.split(|&b| b == b'\n') {
+        if let Some(rest) = line.strip_prefix(b"Umask:") {
+            umask = parse_ascii_u32(rest, 8);
+        } else if let Some(rest) = line.strip_prefix(b"Tgid:") {
+            tgid = parse_ascii_u32(rest, 10);
+        } else if let Some(rest) = line.strip_prefix(b"Threads:") {
+            threads = parse_ascii_u32(rest, 10);
+        }
+        if let (Some(tgid), Some(umask), Some(threads)) = (tgid, umask, threads) {
+            return Some(Status {
+                tgid,
+                umask,
+                threads,
+            });
+        }
+    }
+    None
+}
+
+fn read_status(tid: u32) -> io::Result<Status> {
+    const STACK_LEN: usize = 2048;
+    let path = StackPath::proc_status(tid);
+    let fd = rustix::fs::openat(
+        CWD,
+        path.as_c_str(),
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let mut stack = [MaybeUninit::<u8>::uninit(); STACK_LEN];
+    let init = loop {
+        match rustix::io::read(&fd, &mut stack) {
+            Ok((init, _)) => break init,
+            Err(rustix::io::Errno::INTR) => {}
+            Err(errno) => return Err(errno.into()),
+        }
+    };
+    if let Some(status) = parse_status(init, false) {
+        return Ok(status);
+    }
+    read_status_rest(tid, &fd, init)
+}
+
+#[cold]
+fn read_status_rest(tid: u32, fd: &OwnedFd, prefix: &[u8]) -> io::Result<Status> {
+    let mut full = Vec::with_capacity(prefix.len() + 2048);
+    full.extend_from_slice(prefix);
+    loop {
+        if full.capacity() == full.len() {
+            full.reserve(2048);
+        }
+        match rustix::io::read(fd, rustix::buffer::spare_capacity(&mut full)) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => {}
+            Err(errno) => return Err(errno.into()),
+        }
+    }
+    parse_status(&full, true)
+        .ok_or_else(|| io::Error::other(format!("incomplete /proc/{tid}/status")))
 }
 
 /// The stopped task that made a call.
@@ -126,7 +191,7 @@ impl<'a> Caller<'a> {
     }
 
     /// Copy a path out of the task's memory.
-    pub(crate) fn read_path(&self, address: u64) -> io::Result<Vec<u8>> {
+    pub(crate) fn read_path(&self, address: u64) -> io::Result<PathBytes> {
         let bytes = notify::read_c_string(self.tid, address)?;
         self.still_valid()?;
         Ok(bytes)
@@ -137,6 +202,13 @@ impl<'a> Caller<'a> {
         let bytes = notify::read_memory(self.tid, address, length)?;
         self.still_valid()?;
         Ok(bytes)
+    }
+
+    /// Copy `buffer.len()` bytes out of the task's memory into `buffer`.
+    pub(crate) fn read_bytes_into(&self, address: u64, buffer: &mut [u8]) -> io::Result<()> {
+        notify::read_memory_into(self.tid, address, buffer)?;
+        self.still_valid()?;
+        Ok(())
     }
 
     /// Verify `[address, address + length)` belongs to a readable `MAP_PRIVATE`
@@ -168,7 +240,7 @@ impl<'a> Caller<'a> {
         let Some(end) = address.checked_add(length as u64) else {
             return Ok(false);
         };
-        let maps = std::fs::read_to_string(format!("/proc/{}/maps", self.tid))?;
+        let maps = std::fs::read_to_string(StackPath::proc_maps(self.tid))?;
         let mut cursor = address;
         for line in maps.lines() {
             let mut columns = line.split_whitespace();
@@ -205,7 +277,7 @@ impl<'a> Caller<'a> {
     }
 
     fn seize_siblings(&self, tgid: u32, frozen: &mut FrozenSiblings) -> io::Result<bool> {
-        let task_dir = format!("/proc/{tgid}/task");
+        let task_dir = StackPath::proc_task(tgid);
         for _ in 0..4 {
             let entries = std::fs::read_dir(&task_dir)?;
             let mut added_any = false;
@@ -286,15 +358,15 @@ impl<'a> Caller<'a> {
     /// directory, or the directory descriptor it passed.
     pub(crate) fn base(&self, dirfd: i32) -> io::Result<OwnedFd> {
         let path = if dirfd == AT_FDCWD {
-            format!("/proc/{}/cwd", self.tid)
+            StackPath::proc_cwd(self.tid)
         } else if dirfd >= 0 {
-            format!("/proc/{}/fd/{dirfd}", self.tid)
+            StackPath::proc_fd(self.tid, dirfd)
         } else {
             return Err(io::Error::from_raw_os_error(libc::EBADF));
         };
         let fd = rustix::fs::openat(
             CWD,
-            path,
+            path.as_c_str(),
             OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )
@@ -314,9 +386,10 @@ impl<'a> Caller<'a> {
         if fd < 0 {
             return Err(io::Error::from_raw_os_error(libc::EBADF));
         }
+        let path = StackPath::proc_fd(self.tid, fd);
         let opened = rustix::fs::openat(
             CWD,
-            format!("/proc/{}/fd/{fd}", self.tid),
+            path.as_c_str(),
             OFlags::PATH | OFlags::CLOEXEC,
             Mode::empty(),
         )
@@ -347,20 +420,25 @@ pub(crate) struct Place {
     pub parent: OwnedFd,
     /// The directory's real path.
     pub parent_path: PathBuf,
-    /// The last component, which may be `.` or `..`.
-    pub name: Vec<u8>,
-    /// Whether the path ended in a slash, which the kernel then requires to name
-    /// a directory.
-    pub trailing_slash: bool,
+    /// The last component, with a trailing `/` already appended when the
+    /// original path ended in a slash.
+    kernel_name: PathBytes,
+    /// Length of the last component without any trailing `/`.
+    name_len: usize,
     /// Whether the directory is on `procfs`, where a symbolic link may be a
     /// magic link that the kernel resolves for whoever follows it.
     pub in_proc: bool,
 }
 
 impl Place {
+    /// The last component without any trailing slash.
+    pub(crate) fn name(&self) -> &[u8] {
+        &self.kernel_name[..self.name_len]
+    }
+
     /// The real path the name denotes.
     pub(crate) fn target(&self) -> PathBuf {
-        match self.name.as_slice() {
+        match self.name() {
             b"." | b"" => self.parent_path.clone(),
             b".." => self
                 .parent_path
@@ -371,12 +449,8 @@ impl Place {
     }
 
     /// The name to hand the kernel when performing an operation.
-    pub(crate) fn kernel_name(&self) -> Vec<u8> {
-        let mut name = self.name.clone();
-        if self.trailing_slash {
-            name.push(b'/');
-        }
-        name
+    pub(crate) fn kernel_name(&self) -> &[u8] {
+        &self.kernel_name
     }
 
     /// What the name is right now, without following a symbolic link.
@@ -426,8 +500,26 @@ fn on_procfs(fd: &impl AsFd) -> io::Result<bool> {
 /// Read through `/proc/thread-self`: the thread's table is its own, and
 /// `/proc/self/fd` would name the descriptor of that number in the embedder's.
 pub(crate) fn real_path(fd: &impl AsRawFd) -> io::Result<PathBuf> {
-    let link = rustix::fs::readlink(table::thread_fd_path(fd), Vec::new())?;
+    const STACK_LEN: usize = 512;
+    let path = table::thread_fd_path(fd);
+    let mut stack = [MaybeUninit::<u8>::uninit(); STACK_LEN];
+    let (init, _) = rustix::fs::readlinkat_raw(CWD, path.as_c_str(), &mut stack)?;
+    if init.len() < STACK_LEN {
+        return Ok(PathBuf::from(OsStr::from_bytes(init)));
+    }
+    let link = rustix::fs::readlink(path.as_c_str(), Vec::with_capacity(1024))?;
     Ok(PathBuf::from(OsStr::from_bytes(link.to_bytes())))
+}
+
+fn readlink_at_bytes(dirfd: &OwnedFd, name: &[u8]) -> io::Result<PathBytes> {
+    const STACK_LEN: usize = 512;
+    let mut stack = [MaybeUninit::<u8>::uninit(); STACK_LEN];
+    let (init, _) = rustix::fs::readlinkat_raw(dirfd, name, &mut stack)?;
+    if init.len() < STACK_LEN {
+        return Ok(PathBytes::from_slice(init));
+    }
+    let link = rustix::fs::readlinkat(dirfd, name, Vec::with_capacity(1024))?;
+    Ok(PathBytes::Heap(link.into_bytes()))
 }
 
 /// Resolve `path` to the directory that holds its last component.
@@ -444,14 +536,13 @@ pub(crate) fn resolve(
         return Err(io::Error::from_raw_os_error(libc::ENOENT));
     }
     let (directory, name, trailing_slash) = split(path);
-    let parent = open_directory(caller, base, directory, extra)?;
+    let (parent, in_proc) = open_directory(caller, base, directory, extra)?;
     let parent_path = real_path(&parent)?;
-    let in_proc = on_procfs(&parent)?;
     Ok(Place {
         parent,
         parent_path,
-        name: name.to_vec(),
-        trailing_slash,
+        kernel_name: PathBytes::from_name(name, trailing_slash),
+        name_len: name.len(),
         in_proc,
     })
 }
@@ -461,7 +552,15 @@ fn open_directory(
     base: Base<'_>,
     directory: &[u8],
     extra: ResolveFlags,
-) -> io::Result<OwnedFd> {
+) -> io::Result<(OwnedFd, bool)> {
+    if directory.is_empty() {
+        let fd = match base {
+            Base::Held(fd) => fd.as_fd().try_clone_to_owned()?,
+            Base::Dirfd(dirfd) => caller.base(dirfd)?,
+        };
+        let in_proc = on_procfs(&fd)?;
+        return Ok((fd, in_proc));
+    }
     let anchored = extra.intersects(ResolveFlags::BENEATH | ResolveFlags::IN_ROOT);
     let owned_base;
     let start: Option<&OwnedFd> = match base {
@@ -472,12 +571,6 @@ fn open_directory(
             Some(&owned_base)
         }
     };
-    if directory.is_empty() {
-        return start
-            .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?
-            .as_fd()
-            .try_clone_to_owned();
-    }
 
     let from = start.map_or(CWD, |fd| fd.as_fd());
     // Not `RESOLVE_NO_SYMLINKS` or `RESOLVE_BENEATH`: either would change what
@@ -490,10 +583,16 @@ fn open_directory(
         Mode::empty(),
         extra | ResolveFlags::NO_MAGICLINKS,
     ) {
-        Ok(fd) if !on_procfs(&fd)? => Ok(fd),
-        Ok(_) => walk(caller, start, directory),
+        Ok(fd) if !on_procfs(&fd)? => Ok((fd, false)),
+        Ok(_) => {
+            let fd = walk(caller, start, directory)?;
+            let in_proc = on_procfs(&fd)?;
+            Ok((fd, in_proc))
+        }
         Err(rustix::io::Errno::LOOP) if !extra.contains(ResolveFlags::NO_SYMLINKS) => {
-            walk(caller, start, directory)
+            let fd = walk(caller, start, directory)?;
+            let in_proc = on_procfs(&fd)?;
+            Ok((fd, in_proc))
         }
         Err(errno) => Err(errno.into()),
     }
@@ -547,8 +646,7 @@ fn walk(caller: &Caller<'_>, start: Option<&OwnedFd>, directory: &[u8]) -> io::R
             if followed > MAX_SYMLINKS {
                 return Err(io::Error::from_raw_os_error(libc::ELOOP));
             }
-            let target = rustix::fs::readlinkat(&current, component.as_slice(), Vec::new())?;
-            let target = target.to_bytes();
+            let target = readlink_at_bytes(&current, component.as_slice())?;
             if target.starts_with(b"/") {
                 current = root()?;
             }
@@ -576,37 +674,90 @@ fn open_dir_at(parent: &OwnedFd, name: &[u8]) -> io::Result<OwnedFd> {
     )?)
 }
 
+/// Outcome of the `statat` that [`follow_with_stat`] performed on the final
+/// component.
+pub(crate) enum FollowedStat {
+    /// The non-symlink entry existed and its metadata was read.
+    Present(rustix::fs::Stat),
+    /// The entry did not exist (`ENOENT`).
+    Missing,
+    /// Not checked (e.g. symlink following was skipped or `place.in_proc`).
+    Unchecked,
+}
+
 /// Follow symbolic links at the last component by hand, as the kernel would for
-/// an operation that follows them, so that the name checked is the name acted
-/// on. A magic link is left alone: it is opened, not read.
-pub(crate) fn follow(
+/// an operation that follows them, returning both the resolved [`Place`] and
+/// the [`FollowedStat`] already read while checking whether the final component
+/// is a symlink. A magic link is left alone: it is opened, not read.
+pub(crate) fn follow_with_stat(
     caller: &Caller<'_>,
     mut place: Place,
     extra: ResolveFlags,
-) -> io::Result<Place> {
+) -> io::Result<(Place, FollowedStat)> {
     for _ in 0..MAX_SYMLINKS {
         if place.in_proc {
-            return Ok(place);
+            return Ok((place, FollowedStat::Unchecked));
         }
         let stat = match place.stat() {
             Ok(stat) => stat,
-            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => return Ok(place),
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {
+                return Ok((place, FollowedStat::Missing));
+            }
             Err(error) => return Err(error),
         };
         if FileType::from_raw_mode(stat.st_mode) != FileType::Symlink {
-            return Ok(place);
+            return Ok((place, FollowedStat::Present(stat)));
         }
         if extra.contains(ResolveFlags::NO_SYMLINKS) {
             return Err(io::Error::from_raw_os_error(libc::ELOOP));
         }
-        let target = rustix::fs::readlinkat(&place.parent, place.name.as_slice(), Vec::new())?;
-        place = resolve(caller, Base::Held(&place.parent), target.to_bytes(), extra)?;
+        let target = readlink_at_bytes(&place.parent, place.name())?;
+        place = resolve(caller, Base::Held(&place.parent), &target, extra)?;
     }
     Err(io::Error::from_raw_os_error(libc::ELOOP))
+}
+
+/// Follow symbolic links at the last component by hand, discarding the final
+/// `statat` result.
+pub(crate) fn follow(caller: &Caller<'_>, place: Place, extra: ResolveFlags) -> io::Result<Place> {
+    follow_with_stat(caller, place, extra).map(|(place, _)| place)
 }
 
 /// The real path of the object a descriptor denotes, and what it is.
 pub(crate) fn identify(fd: &OwnedFd) -> io::Result<(PathBuf, rustix::fs::Stat)> {
     let stat = rustix::fs::fstat(fd)?;
     Ok((real_path(fd)?, stat))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn parse_status_extracts_fields_and_rejects_truncated_lines() {
+        let sample = b"Name:\tcc1\nUmask:\t0027\nState:\tS (sleeping)\nTgid:\t4321\nPid:\t4322\nThreads:\t12\nSigQ:\t0/100\n";
+        let parsed = parse_status(sample, false).unwrap();
+        assert_eq!(parsed.tgid, 4321);
+        assert_eq!(parsed.umask, 0o027);
+        assert_eq!(parsed.threads, 12);
+
+        // If the buffer stops mid-line on `Threads:\t1` before EOF (`complete = false`),
+        // `parse_status` must not misread `12` as `1`.
+        let truncated = b"Name:\tcc1\nUmask:\t0022\nTgid:\t99\nThreads:\t1";
+        assert!(parse_status(truncated, false).is_none());
+        let complete = parse_status(truncated, true).unwrap();
+        assert_eq!(complete.threads, 1);
+
+        let missing = b"Name:\tcc1\nUmask:\t0022\nTgid:\t99\n";
+        assert!(parse_status(missing, true).is_none());
+    }
+
+    #[test]
+    fn read_status_reads_current_process() {
+        let status = read_status(std::process::id()).unwrap();
+        assert_eq!(status.tgid, std::process::id());
+        assert!(status.threads >= 1);
+    }
 }

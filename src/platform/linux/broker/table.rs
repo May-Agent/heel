@@ -26,10 +26,13 @@
 //! * a panic would run the embedder's panic hook on the thread, which is why
 //!   the code that runs there returns errno values and does not panic.
 
+use std::ffi::{CStr, OsStr};
 use std::io;
 use std::io::{IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::{Builder, JoinHandle, Scope, ScopedJoinHandle};
 
@@ -46,11 +49,122 @@ const CLOSE_RANGE_UNSHARE: libc::c_uint = 1 << 1;
 /// The most descriptors one message carries, `SCM_MAX_FD`.
 pub(crate) const MAX_FDS: usize = 253;
 
+/// A NUL-terminated ASCII procfs path formatted on the stack.
+#[derive(Clone, Copy)]
+pub(crate) struct StackPath {
+    buf: [u8; 64],
+    len: usize,
+}
+
+impl StackPath {
+    fn new() -> Self {
+        Self {
+            buf: [0; 64],
+            len: 0,
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        let end = self.len + bytes.len();
+        debug_assert!(end < self.buf.len());
+        self.buf[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+        self.buf[self.len] = 0;
+    }
+
+    fn push_u32(&mut self, mut value: u32) {
+        let mut digits = [0u8; 10];
+        let mut i = digits.len();
+        loop {
+            i -= 1;
+            digits[i] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        self.push_bytes(&digits[i..]);
+    }
+
+    fn push_i32(&mut self, value: i32) {
+        if value < 0 {
+            self.push_bytes(b"-");
+        }
+        self.push_u32(value.unsigned_abs());
+    }
+
+    fn proc_tid(tid: u32, suffix: &[u8]) -> Self {
+        let mut path = Self::new();
+        path.push_bytes(b"/proc/");
+        path.push_u32(tid);
+        path.push_bytes(suffix);
+        path
+    }
+
+    /// `/proc/<tid>/cwd`.
+    pub(crate) fn proc_cwd(tid: u32) -> Self {
+        Self::proc_tid(tid, b"/cwd")
+    }
+
+    /// `/proc/<tid>/fd/<fd>`.
+    pub(crate) fn proc_fd(tid: u32, fd: i32) -> Self {
+        let mut path = Self::proc_tid(tid, b"/fd/");
+        path.push_i32(fd);
+        path
+    }
+
+    /// `/proc/<tid>/status`.
+    pub(crate) fn proc_status(tid: u32) -> Self {
+        Self::proc_tid(tid, b"/status")
+    }
+
+    /// `/proc/<tid>/stat`.
+    pub(crate) fn proc_stat(tid: u32) -> Self {
+        Self::proc_tid(tid, b"/stat")
+    }
+
+    /// `/proc/<tid>/syscall`.
+    pub(crate) fn proc_syscall(tid: u32) -> Self {
+        Self::proc_tid(tid, b"/syscall")
+    }
+
+    /// `/proc/<tid>/maps`.
+    pub(crate) fn proc_maps(tid: u32) -> Self {
+        Self::proc_tid(tid, b"/maps")
+    }
+
+    /// `/proc/<tgid>/task`.
+    pub(crate) fn proc_task(tgid: u32) -> Self {
+        Self::proc_tid(tgid, b"/task")
+    }
+
+    /// The path as a NUL-terminated C string.
+    pub(crate) fn as_c_str(&self) -> &CStr {
+        // SAFETY: only non-NUL ASCII bytes are written in `0..self.len` and
+        // `self.buf[self.len]` is always `0`.
+        unsafe { CStr::from_bytes_with_nul_unchecked(&self.buf[..=self.len]) }
+    }
+
+    /// The path as a `&Path`.
+    pub(crate) fn as_path(&self) -> &Path {
+        Path::new(OsStr::from_bytes(&self.buf[..self.len]))
+    }
+}
+
+impl AsRef<Path> for StackPath {
+    fn as_ref(&self) -> &Path {
+        self.as_path()
+    }
+}
+
 /// The path of descriptor `fd` of the calling thread's own table.
 ///
 /// Never `/proc/self/fd`, which resolves through the thread-group leader.
-pub(crate) fn thread_fd_path(fd: &impl AsRawFd) -> String {
-    format!("/proc/thread-self/fd/{}", fd.as_raw_fd())
+pub(crate) fn thread_fd_path(fd: &impl AsRawFd) -> StackPath {
+    let mut path = StackPath::new();
+    path.push_bytes(b"/proc/thread-self/fd/");
+    path.push_i32(fd.as_raw_fd());
+    path
 }
 
 fn close_range(first: u32, last: u32, flags: libc::c_uint) -> io::Result<()> {
@@ -336,6 +450,12 @@ mod tests {
 
     use super::*;
 
+    impl StackPath {
+        fn as_str(&self) -> &str {
+            std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+        }
+    }
+
     /// Whether a thread of another table is refused a write lock on `path`.
     fn locked_for_others(path: &std::path::Path) -> bool {
         std::thread::scope(|scope| {
@@ -534,7 +654,7 @@ mod tests {
         .unwrap()
         .unwrap();
         let (helper, number, by_thread, by_leader) = seen;
-        assert_eq!(helper, format!("/proc/thread-self/fd/{number}"));
+        assert_eq!(helper.as_str(), format!("/proc/thread-self/fd/{number}"));
         assert_eq!(by_thread, Some(wanted.clone()));
         assert_ne!(
             by_leader,
@@ -563,5 +683,21 @@ mod tests {
         .unwrap();
         assert!(shared, "a thread of the starter's table");
         assert!(!private, "a thread of a table of its own");
+    }
+
+    #[test]
+    fn stack_paths_format_proc_entries_without_allocation() {
+        assert_eq!(StackPath::proc_cwd(42).as_str(), "/proc/42/cwd");
+        assert_eq!(StackPath::proc_fd(42, 7).as_str(), "/proc/42/fd/7");
+        assert_eq!(
+            StackPath::proc_fd(u32::MAX, 0).as_str(),
+            format!("/proc/{}/fd/0", u32::MAX)
+        );
+        assert_eq!(StackPath::proc_status(123).as_str(), "/proc/123/status");
+        assert_eq!(StackPath::proc_stat(123).as_str(), "/proc/123/stat");
+        assert_eq!(StackPath::proc_syscall(123).as_str(), "/proc/123/syscall");
+        assert_eq!(StackPath::proc_maps(123).as_str(), "/proc/123/maps");
+        assert_eq!(StackPath::proc_task(123).as_str(), "/proc/123/task");
+        assert_eq!(StackPath::proc_cwd(1).as_c_str().to_bytes(), b"/proc/1/cwd");
     }
 }

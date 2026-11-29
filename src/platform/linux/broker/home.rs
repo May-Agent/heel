@@ -64,9 +64,7 @@ impl Deref for Shared {
 
 /// The lock a call holds while it is served.
 pub(crate) enum Held<'a> {
-    /// Taken by a call that names no file.
-    None,
-    /// Taken by every call but a rename.
+    /// Taken by mutating calls other than rename.
     Shared(#[allow(dead_code)] RwLockReadGuard<'a, ()>),
     /// Taken by a rename, so that no name changes under a call that checked it.
     Exclusive(#[allow(dead_code)] RwLockWriteGuard<'a, ()>),
@@ -85,38 +83,35 @@ impl Shared {
 
     /// Lock for serving `syscall`.
     pub(crate) fn hold_for(&self, syscall: Syscall) -> Held<'_> {
-        if syscall == Syscall::Connect {
-            return Held::None;
-        }
         if matches!(
             syscall,
             Syscall::Rename | Syscall::Renameat | Syscall::Renameat2
         ) {
-            Held::Exclusive(
-                self.home
-                    .rename_lock
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner),
-            )
+            self.exclusive_lock()
         } else {
-            Held::Shared(
-                self.home
-                    .rename_lock
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner),
-            )
+            self.read_lock()
         }
     }
 
-    /// The shared side of the lock, for a call that turns out to name a file.
+    /// The shared side of the lock, for a call that acts on a file.
     pub(crate) fn read_lock(&self) -> Held<'_> {
-        self.hold_for(Syscall::Open)
+        Held::Shared(
+            self.home
+                .rename_lock
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 
     /// The exclusive side of the lock, blocking concurrent directory mutations
-    /// while a continued `connect` resolves its pathname in the kernel.
+    /// while a rename or continued `connect` resolves its pathname in the kernel.
     pub(crate) fn exclusive_lock(&self) -> Held<'_> {
-        self.hold_for(Syscall::Rename)
+        Held::Exclusive(
+            self.home
+                .rename_lock
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 
     /// Whether a connection to `ip:port` is the one the sandbox may make.
@@ -278,14 +273,27 @@ fn serve(serving: &Arc<Serving>, notification: &libc::seccomp_notif) {
 /// the peer's listen backlog is full (`unix_find_other` runs at the very start
 /// of `unix_stream_connect` before any backlog wait).
 fn wait_connect_settled(tid: u32, connect_nr: i64) {
-    let path = format!("/proc/{tid}/syscall");
+    let path = table::StackPath::proc_syscall(tid);
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(5);
+    let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 128];
     for spin in 0u32.. {
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(fd) = rustix::fs::openat(
+            rustix::fs::CWD,
+            path.as_c_str(),
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        ) else {
             break;
         };
-        let first = text.split_whitespace().next().unwrap_or("");
-        if first != connect_nr.to_string() {
+        let Ok((init, _)) = rustix::io::read(&fd, &mut buf) else {
+            break;
+        };
+        let first = init
+            .split(|&b| b.is_ascii_whitespace())
+            .find(|part| !part.is_empty())
+            .and_then(|part| std::str::from_utf8(part).ok())
+            .and_then(|part| part.parse::<i64>().ok());
+        if first != Some(connect_nr) {
             break;
         }
         if std::time::Instant::now() >= deadline {

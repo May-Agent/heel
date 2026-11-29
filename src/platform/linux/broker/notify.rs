@@ -41,9 +41,96 @@ pub(crate) enum Reply {
     /// The call failed with this errno.
     Errno(i32),
     /// The call opened this file, to be installed in the caller.
-    Fd { fd: OwnedFd, cloexec: bool },
+    ///
+    /// `writable` is true when the open file description holds a write
+    /// reference (`O_WRONLY` / `O_RDWR`), in which case the broker must close
+    /// its copy before resuming the caller to avoid `ETXTBSY`.
+    Fd {
+        fd: OwnedFd,
+        cloexec: bool,
+        writable: bool,
+    },
     /// Let the kernel run the call as the caller made it.
     Continue,
+}
+
+/// Inline-first byte buffer for paths and short strings copied from the stopped
+/// process, avoiding heap allocation for names up to 256 bytes.
+#[derive(Debug)]
+pub(crate) enum PathBytes {
+    Inline { buf: [u8; 256], len: usize },
+    Heap(Vec<u8>),
+}
+
+impl PathBytes {
+    /// Build a `PathBytes` from `bytes`, staying on the stack up to 256 bytes.
+    pub(crate) fn from_slice(bytes: &[u8]) -> Self {
+        if bytes.len() <= 256 {
+            let mut buf = [0u8; 256];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline {
+                buf,
+                len: bytes.len(),
+            }
+        } else {
+            Self::Heap(bytes.to_vec())
+        }
+    }
+
+    /// Build a `PathBytes` from a final component, optionally appending a
+    /// trailing `/`.
+    pub(crate) fn from_name(name: &[u8], trailing_slash: bool) -> Self {
+        let total = name.len() + usize::from(trailing_slash);
+        if total <= 256 {
+            let mut buf = [0u8; 256];
+            buf[..name.len()].copy_from_slice(name);
+            if trailing_slash {
+                buf[name.len()] = b'/';
+            }
+            Self::Inline { buf, len: total }
+        } else {
+            let mut vec = Vec::with_capacity(total);
+            vec.extend_from_slice(name);
+            if trailing_slash {
+                vec.push(b'/');
+            }
+            Self::Heap(vec)
+        }
+    }
+
+    /// Append `extra` bytes to the buffer.
+    pub(crate) fn extend_from_slice(&mut self, extra: &[u8]) {
+        match self {
+            Self::Inline { buf, len } if *len + extra.len() <= buf.len() => {
+                buf[*len..*len + extra.len()].copy_from_slice(extra);
+                *len += extra.len();
+            }
+            Self::Inline { buf, len } => {
+                let mut vec = Vec::with_capacity(*len + extra.len());
+                vec.extend_from_slice(&buf[..*len]);
+                vec.extend_from_slice(extra);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.extend_from_slice(extra),
+        }
+    }
+}
+
+impl std::ops::Deref for PathBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+impl AsRef<[u8]> for PathBytes {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
 }
 
 /// Check that the kernel's notification structures are the ones this build was
@@ -156,16 +243,28 @@ impl Listener {
             Reply::Value(value) => self.send(id, value, 0, 0),
             Reply::Errno(errno) => self.send(id, 0, -errno, 0),
             Reply::Continue => self.send(id, 0, 0, libc::SECCOMP_USER_NOTIF_FLAG_CONTINUE as u32),
-            Reply::Fd { fd, cloexec } => {
-                // The descriptor is installed without `SECCOMP_ADDFD_FLAG_SEND`,
-                // so the caller stays stopped until the answer below: the
-                // broker's own copy must be closed first, or a file the caller
+            Reply::Fd {
+                fd,
+                cloexec,
+                writable,
+            } => {
+                // For writable descriptors, install without
+                // `SECCOMP_ADDFD_FLAG_SEND` so the caller stays stopped until
+                // the broker closes its own copy; otherwise a file the caller
                 // just wrote is still open for writing here and its `execve`
                 // fails with `ETXTBSY`. The filter's `WAIT_KILLABLE_RECV` keeps
-                // the caller waiting across both steps.
+                // the caller waiting across both steps. Non-writable
+                // descriptors (`O_RDONLY` / `O_PATH`) cannot cause `ETXTBSY`,
+                // so `SECCOMP_ADDFD_FLAG_SEND` combines install and reply into
+                // one ioctl.
+                let atomic = !writable;
                 let mut request = libc::seccomp_notif_addfd {
                     id,
-                    flags: 0,
+                    flags: if atomic {
+                        libc::SECCOMP_ADDFD_FLAG_SEND as u32
+                    } else {
+                        0
+                    },
                     srcfd: u32::try_from(fd.as_raw_fd()).map_err(io::Error::other)?,
                     newfd: 0,
                     newfd_flags: if cloexec { libc::O_CLOEXEC as u32 } else { 0 },
@@ -180,6 +279,7 @@ impl Listener {
                 };
                 drop(fd);
                 match cvt(result) {
+                    Ok(_) if atomic => Ok(()),
                     Ok(installed) => self.send(id, i64::from(installed), 0, 0),
                     // The task is gone, so there is nobody to answer.
                     Err(error) if error.raw_os_error() == Some(libc::ENOENT) => Err(error),
@@ -221,18 +321,18 @@ fn cvt(result: libc::c_int) -> io::Result<libc::c_int> {
     }
 }
 
-/// Copy `length` bytes from address `address` of the task `tid`.
-pub(crate) fn read_memory(tid: u32, address: u64, length: usize) -> io::Result<Vec<u8>> {
-    let mut buffer = vec![0u8; length];
+/// Copy `buffer.len()` bytes from address `address` of the task `tid` into
+/// `buffer`.
+pub(crate) fn read_memory_into(tid: u32, address: u64, buffer: &mut [u8]) -> io::Result<()> {
     let mut done = 0;
-    while done < length {
+    while done < buffer.len() {
         let local = libc::iovec {
             iov_base: buffer[done..].as_mut_ptr().cast(),
-            iov_len: length - done,
+            iov_len: buffer.len() - done,
         };
         let remote = libc::iovec {
             iov_base: (address as usize + done) as *mut libc::c_void,
-            iov_len: length - done,
+            iov_len: buffer.len() - done,
         };
         // SAFETY: both iovecs are valid for the call, the local one points into
         // `buffer`, and the remote one is only ever read by the kernel.
@@ -243,26 +343,54 @@ pub(crate) fn read_memory(tid: u32, address: u64, length: usize) -> io::Result<V
             Err(_) => return Err(io::Error::last_os_error()),
         }
     }
+    Ok(())
+}
+
+/// Copy `length` bytes from address `address` of the task `tid`.
+pub(crate) fn read_memory(tid: u32, address: u64, length: usize) -> io::Result<Vec<u8>> {
+    let mut buffer = vec![0u8; length];
+    read_memory_into(tid, address, &mut buffer)?;
     Ok(buffer)
 }
 
-/// Copy the NUL-terminated string at `address` of the task `tid`, one page at a
-/// time so that a string ending just before an unmapped page is still read.
-pub(crate) fn read_c_string(tid: u32, address: u64) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    let mut at = address;
+/// Copy the NUL-terminated string at `address` of the task `tid`, never
+/// crossing a page boundary so that a string ending just before an unmapped
+/// page is still read.
+pub(crate) fn read_c_string(tid: u32, address: u64) -> io::Result<PathBytes> {
+    const INITIAL: usize = 256;
+    let mut buf = [0u8; INITIAL];
+    let to_page_end = PAGE - (address as usize % PAGE);
+    let first = to_page_end.min(INITIAL);
+    read_memory_into(tid, address, &mut buf[..first])?;
+    if let Some(end) = buf[..first].iter().position(|&byte| byte == 0) {
+        return Ok(PathBytes::Inline { buf, len: end });
+    }
+    read_c_string_rest(tid, address, &buf[..first])
+}
+
+#[cold]
+fn read_c_string_rest(tid: u32, address: u64, prefix: &[u8]) -> io::Result<PathBytes> {
+    let mut bytes = Vec::with_capacity(prefix.len() + 256);
+    bytes.extend_from_slice(prefix);
+    let mut at = address
+        .checked_add(prefix.len() as u64)
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EFAULT))?;
+    let mut chunk = [0u8; PAGE];
     loop {
-        let to_page_end = PAGE - (at as usize % PAGE);
-        let chunk = read_memory(tid, at, to_page_end)?;
-        if let Some(end) = chunk.iter().position(|&byte| byte == 0) {
-            bytes.extend_from_slice(&chunk[..end]);
-            return Ok(bytes);
-        }
-        bytes.extend_from_slice(&chunk);
         if bytes.len() >= PATH_MAX {
             return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
         }
-        at += to_page_end as u64;
+        let to_page_end = PAGE - (at as usize % PAGE);
+        let len = to_page_end.min(PATH_MAX - bytes.len());
+        read_memory_into(tid, at, &mut chunk[..len])?;
+        if let Some(end) = chunk[..len].iter().position(|&byte| byte == 0) {
+            bytes.extend_from_slice(&chunk[..end]);
+            return Ok(PathBytes::Heap(bytes));
+        }
+        bytes.extend_from_slice(&chunk[..len]);
+        at = at
+            .checked_add(len as u64)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EFAULT))?;
     }
 }
 
@@ -274,4 +402,79 @@ pub(crate) fn steal_fd(tgid: u32, fd: RawFd) -> io::Result<OwnedFd> {
     let stolen =
         rustix::process::pidfd_getfd(&pidfd, fd, rustix::process::PidfdGetfdFlags::empty())?;
     Ok(stolen)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn read_c_string_handles_short_long_and_path_max_bounds() {
+        let pid = std::process::id();
+
+        let short = b"conftest.c\0";
+        let got = read_c_string(pid, short.as_ptr() as u64).unwrap();
+        assert_eq!(&*got, b"conftest.c");
+        assert!(matches!(got, PathBytes::Inline { .. }));
+
+        let empty = b"\0";
+        let got = read_c_string(pid, empty.as_ptr() as u64).unwrap();
+        assert_eq!(&*got, b"");
+
+        let mut long = vec![b'a'; 500];
+        long.push(0);
+        let got = read_c_string(pid, long.as_ptr() as u64).unwrap();
+        assert_eq!(&*got, &long[..500]);
+
+        let mut max_ok = vec![b'b'; PATH_MAX - 1];
+        max_ok.push(0);
+        let got = read_c_string(pid, max_ok.as_ptr() as u64).unwrap();
+        assert_eq!(got.len(), PATH_MAX - 1);
+
+        let mut too_long = vec![b'c'; PATH_MAX];
+        too_long.push(0);
+        let err = read_c_string(pid, too_long.as_ptr() as u64).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENAMETOOLONG));
+
+        let err = read_c_string(pid, 0).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EFAULT));
+    }
+
+    #[test]
+    fn read_c_string_stops_before_unmapped_page() {
+        let pid = std::process::id();
+        // SAFETY: anonymous private mapping of two pages, second made inaccessible.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                PAGE * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        // SAFETY: second page lies within the two-page mapping.
+        assert_eq!(
+            unsafe { libc::mprotect(base.cast::<u8>().add(PAGE).cast(), PAGE, libc::PROT_NONE) },
+            0
+        );
+        let msg = b"edge.c\0";
+        // SAFETY: `msg` fits in the last `msg.len()` bytes of the first writable page.
+        let start = unsafe {
+            let ptr = base.cast::<u8>().add(PAGE - msg.len());
+            std::ptr::copy_nonoverlapping(msg.as_ptr(), ptr, msg.len());
+            ptr
+        };
+        let got = read_c_string(pid, start as u64).unwrap();
+        assert_eq!(&*got, b"edge.c");
+
+        // SAFETY: `base` was mapped with length `PAGE * 2`.
+        unsafe {
+            libc::munmap(base, PAGE * 2);
+        }
+    }
 }
