@@ -279,7 +279,7 @@ impl<'a> Caller<'a> {
     fn seize_siblings(&self, tgid: u32, frozen: &mut FrozenSiblings) -> io::Result<bool> {
         let task_dir = StackPath::proc_task(tgid);
         for _ in 0..4 {
-            let entries = std::fs::read_dir(&task_dir)?;
+            let entries = std::fs::read_dir(task_dir)?;
             let mut added_any = false;
             for entry in entries {
                 let Ok(entry) = entry else {

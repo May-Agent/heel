@@ -56,6 +56,9 @@ pub(crate) enum Reply {
 
 /// Inline-first byte buffer for paths and short strings copied from the stopped
 /// process, avoiding heap allocation for names up to 256 bytes.
+// Inline stack storage is the common case (paths <= 256 bytes); boxing the
+// inline variant would defeat the zero-allocation fast path.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub(crate) enum PathBytes {
     Inline { buf: [u8; 256], len: usize },
@@ -458,10 +461,9 @@ mod tests {
         };
         assert_ne!(base, libc::MAP_FAILED);
         // SAFETY: second page lies within the two-page mapping.
-        assert_eq!(
-            unsafe { libc::mprotect(base.cast::<u8>().add(PAGE).cast(), PAGE, libc::PROT_NONE) },
-            0
-        );
+        let rc =
+            unsafe { libc::mprotect(base.cast::<u8>().add(PAGE).cast(), PAGE, libc::PROT_NONE) };
+        assert_eq!(rc, 0);
         let msg = b"edge.c\0";
         // SAFETY: `msg` fits in the last `msg.len()` bytes of the first writable page.
         let start = unsafe {
