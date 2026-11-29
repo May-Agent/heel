@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, RwLock};
 
-use crate::config::SandboxConfigData;
+use crate::config::{ProcessIsolation, SandboxConfigData};
 use crate::error::{Error, Result};
 use crate::grant::{Access, Grant};
 use crate::platform::child::unix::UnixChild;
@@ -33,11 +33,11 @@ struct LiveRules {
     ruleset: landlock_rules::PreparedRuleset,
 }
 
-/// Linux sandbox backend using a persistent namespace container (`userns` +
-/// `pidns` + `mountns`) per sandbox, Landlock for files and network, and
-/// Seccomp for syscalls.
+/// Linux sandbox backend using a persistent per-sandbox runner (either a
+/// `userns` + `pidns` + `mountns` container or a host-namespace subreaper),
+/// Landlock for files and network, and Seccomp for syscalls.
 pub struct LinuxBackend {
-    /// Persistent in-namespace PID 1 runner (`None` under `host_access`).
+    /// Persistent runner (`None` under `host_access`).
     runner: Option<Arc<Runner>>,
     /// Lazily staged `heel-unix-runner` used by supervised PTY spawns under
     /// `host_access`, keeping wire compatibility with external `heel` binaries.
@@ -111,6 +111,14 @@ impl LinuxBackend {
             });
         }
 
+        if config.process_isolation() == ProcessIsolation::Subreaper && config.parent().is_some() {
+            return Err(Error::InvalidProfile(
+                "ProcessIsolation::Subreaper cannot be combined with parent(); \
+                 nested containers require ProcessIsolation::Namespace"
+                    .to_owned(),
+            ));
+        }
+
         let kernel = detect_kernel_version()?;
         if kernel < MIN_KERNEL_VERSION {
             return Err(Error::UnsupportedPlatformVersion {
@@ -122,7 +130,7 @@ impl LinuxBackend {
 
         landlock_rules::probe_support()?;
 
-        let runner = Runner::start_linux(config.parent())?;
+        let runner = Runner::start_linux(config.process_isolation(), config.parent())?;
         let mut config = config.clone();
         let mut internal_grants = Vec::new();
         if let Some(exec_path) = runner.runner_executable() {
@@ -154,7 +162,12 @@ impl LinuxBackend {
             seccomp_filter::build_filter(proxy_port.is_some(), runner.fixed_ids())?
                 .encode_programs();
 
-        tracing::info!(%kernel, broker = broker.is_some(), "Linux sandbox backend initialized");
+        tracing::info!(
+            %kernel,
+            isolation = ?config.process_isolation(),
+            broker = broker.is_some(),
+            "Linux sandbox backend initialized"
+        );
         Ok(Self {
             runner: Some(runner),
             host_runner: Mutex::new(None),

@@ -389,3 +389,24 @@ async fn running_linux_command_keeps_launch_grants_across_set_grants() {
     );
     assert!(!early_file.exists());
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn subreaper_child_cannot_nest_in_namespace_parent() {
+    let parent = start(SandboxConfigBuilder::default()).await;
+    let config = SandboxConfigBuilder::default()
+        .process_isolation(heel::ProcessIsolation::Subreaper)
+        .parent(parent.handle())
+        .build();
+    let err =
+        match heel::Sandbox::with_config_and_executor(config, executor_core::tokio::TokioGlobal)
+            .await
+        {
+            Ok(_) => panic!("Subreaper child with Namespace parent must fail fast"),
+            Err(err) => err,
+        };
+    assert!(
+        matches!(err, heel::Error::InvalidProfile(_)),
+        "expected Error::InvalidProfile, got {err:?}"
+    );
+}
