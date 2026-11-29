@@ -67,7 +67,7 @@ use crate::platform::linux::landlock_rules::{
 
 use check::{Guard, InodeId};
 use diag::Diagnostic;
-use filter::Coverage;
+use filter::{Coverage, ReadCoverage};
 use pool::{Pool, PoolPlan};
 use sink::DenialSink;
 
@@ -287,7 +287,7 @@ impl Broker {
             }
             let coverage = Coverage {
                 files: true,
-                reads: guard.watches_reads(),
+                reads: read_coverage(guard.watches_reads(), config.audit_file_read_denials()),
             };
             (
                 sandbox_ruleset,
@@ -310,7 +310,7 @@ impl Broker {
                 Vec::new(),
                 Coverage {
                     files: false,
-                    reads: false,
+                    reads: ReadCoverage::None,
                 },
             )
         };
@@ -496,7 +496,7 @@ impl Broker {
             .map_err(|_| Error::InitFailed("the broker's home thread exited".to_owned()))??;
         let new_program = encode_coverage_program(Coverage {
             files: true,
-            reads: new_guard.watches_reads(),
+            reads: read_coverage(new_guard.watches_reads(), config.audit_file_read_denials()),
         })?;
         *self
             .sandbox_rules
@@ -508,6 +508,16 @@ impl Broker {
             .unwrap_or_else(PoisonError::into_inner) = new_program;
         *self.guard.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(new_guard);
         Ok(ruleset)
+    }
+}
+
+fn read_coverage(watches_reads: bool, audit_file_read_denials: bool) -> ReadCoverage {
+    if !watches_reads {
+        ReadCoverage::None
+    } else if audit_file_read_denials {
+        ReadCoverage::All
+    } else {
+        ReadCoverage::Directories
     }
 }
 
@@ -662,6 +672,14 @@ mod ptrace_scope_tests {
             parse_ptrace_scope("lots").unwrap_err(),
             Error::InitFailed(_)
         ));
+    }
+
+    #[test]
+    fn read_coverage_maps_policy_and_audit_flags() {
+        assert_eq!(read_coverage(false, false), ReadCoverage::None);
+        assert_eq!(read_coverage(false, true), ReadCoverage::None);
+        assert_eq!(read_coverage(true, false), ReadCoverage::Directories);
+        assert_eq!(read_coverage(true, true), ReadCoverage::All);
     }
 }
 

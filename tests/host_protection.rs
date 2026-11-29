@@ -579,7 +579,11 @@ mod enforced {
         let path = std::fs::canonicalize(home.path())
             .unwrap()
             .join(".ssh/id_ed25519");
-        let sandbox = start(reader(DenyAll, home.path())).await;
+        #[cfg(target_os = "linux")]
+        let builder = reader(DenyAll, home.path()).audit_file_read_denials(true);
+        #[cfg(not(target_os = "linux"))]
+        let builder = reader(DenyAll, home.path());
+        let sandbox = start(builder).await;
 
         let recorder = sandbox.record_denials().await.expect("recording starts");
         let output = sh(&sandbox, &format!("cat '{}'", path.display())).await;

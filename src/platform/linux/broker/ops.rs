@@ -21,7 +21,9 @@
 //! numbers it knows nothing about.
 
 use std::cell::Cell;
+use std::ffi::OsStr;
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -36,7 +38,7 @@ use super::diag::Diagnostic;
 use super::filter::{Syscall, WRITE_OPEN_FLAGS};
 use super::home::Context;
 use super::net;
-use super::notify::{PathBytes, Reply};
+use super::notify::{self, PathBytes, Reply};
 use super::pool::Kind;
 use super::resolve::{self, AT_FDCWD, Base, Caller, FollowedStat, Place};
 use super::sink::Operation;
@@ -363,9 +365,14 @@ fn open_with(
 /// above one is opened here, because Landlock grants it nothing to list.
 ///
 /// The common `Reply::Continue` path runs without acquiring `rename_lock`
-/// because Landlock enforces the kernel open; only the rare ancestor-directory
-/// open acquires `read_lock` and re-resolves before opening in the broker's
-/// unrestricted domain.
+/// because Landlock enforces the kernel open, and skips `still_valid()`
+/// because `NOTIF_SEND` validates the notification id atomically in the kernel.
+/// Absolute, symlink-following opens without extra `openat2` resolution flags
+/// take a single-`openat2` + stack-`readlinkat_raw` fast path with no heap
+/// allocation; anything that fails or needs special handling falls through to
+/// `resolve::resolve` + `resolve::follow`. Refusals validate `still_valid()`
+/// before recording, and the rare ancestor-directory open acquires `read_lock`
+/// and re-resolves before opening in the broker's unrestricted domain.
 fn open_read(
     ctx: &Context,
     call: &Call<'_>,
@@ -378,9 +385,41 @@ fn open_read(
     if !shared.guard().watches_reads() {
         return Ok(Reply::Continue);
     }
-    let Ok(bytes) = path_argument(call, path) else {
+    let Ok(bytes) = notify::read_c_string(call.caller.tid, call.address(path)) else {
         return Ok(Reply::Continue);
     };
+    if bytes.starts_with(b"/")
+        && flags & libc::O_NOFOLLOW as u32 == 0
+        && resolve_flags.is_empty()
+        && let Ok(fd) = rustix::fs::openat2(
+            CWD,
+            &*bytes,
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_MAGICLINKS,
+        )
+    {
+        const STACK_LEN: usize = 512;
+        let mut stack = [MaybeUninit::<u8>::uninit(); STACK_LEN];
+        let fd_path = table::thread_fd_path(&fd);
+        if let Ok((real, _)) = rustix::fs::readlinkat_raw(CWD, fd_path.as_c_str(), &mut stack)
+            && real.len() < STACK_LEN
+        {
+            let target = Path::new(OsStr::from_bytes(real));
+            let g = shared.guard();
+            if g.read_denied(target) {
+                if call.caller.still_valid().is_err() {
+                    return Ok(Reply::Continue);
+                }
+                return Err(refuse(ctx, call, Operation::ReadData, target));
+            }
+            if !g.is_ancestor(target) {
+                return Ok(Reply::Continue);
+            }
+            drop(fd);
+            return open_read_ancestor(ctx, call, dirfd, &bytes, flags, resolve_flags);
+        }
+    }
     // Anything this cannot resolve is the kernel's to answer.
     let Ok(mut place) = resolve::resolve(call.caller, Base::Dirfd(dirfd), &bytes, resolve_flags)
     else {
@@ -398,38 +437,59 @@ fn open_read(
         (g.read_denied(&target), g.is_ancestor(&target))
     };
     if denied {
+        if call.caller.still_valid().is_err() {
+            return Ok(Reply::Continue);
+        }
         return Err(refuse(ctx, call, Operation::ReadData, &target));
     }
     if is_anc {
-        let _held = shared.read_lock();
-        let Ok(mut place) =
-            resolve::resolve(call.caller, Base::Dirfd(dirfd), &bytes, resolve_flags)
-        else {
+        return open_read_ancestor(ctx, call, dirfd, &bytes, flags, resolve_flags);
+    }
+    Ok(Reply::Continue)
+}
+
+fn open_read_ancestor(
+    ctx: &Context,
+    call: &Call<'_>,
+    dirfd: i32,
+    bytes: &[u8],
+    flags: u32,
+    resolve_flags: ResolveFlags,
+) -> Out {
+    if call.caller.still_valid().is_err() {
+        return Ok(Reply::Continue);
+    }
+    let shared = ctx.shared();
+    let _held = shared.read_lock();
+    let Ok(mut place) = resolve::resolve(call.caller, Base::Dirfd(dirfd), bytes, resolve_flags)
+    else {
+        return Ok(Reply::Continue);
+    };
+    if flags & libc::O_NOFOLLOW as u32 == 0 {
+        match resolve::follow(call.caller, place, resolve_flags) {
+            Ok(followed) => place = followed,
+            Err(_) => return Ok(Reply::Continue),
+        }
+    }
+    let target = place.target();
+    let (denied, is_anc) = {
+        let g = shared.guard();
+        (g.read_denied(&target), g.is_ancestor(&target))
+    };
+    if denied {
+        if call.caller.still_valid().is_err() {
             return Ok(Reply::Continue);
-        };
-        if flags & libc::O_NOFOLLOW as u32 == 0 {
-            match resolve::follow(call.caller, place, resolve_flags) {
-                Ok(followed) => place = followed,
-                Err(_) => return Ok(Reply::Continue),
-            }
         }
-        let target = place.target();
-        let (denied, is_anc) = {
-            let g = shared.guard();
-            (g.read_denied(&target), g.is_ancestor(&target))
-        };
-        if denied {
-            return Err(refuse(ctx, call, Operation::ReadData, &target));
-        }
-        if is_anc {
-            let fd = rustix::fs::openat(
-                &place.parent,
-                place.kernel_name(),
-                oflags(flags) | OFlags::NOCTTY | nofollow(&place),
-                Mode::empty(),
-            )?;
-            return Ok(installed(fd, flags));
-        }
+        return Err(refuse(ctx, call, Operation::ReadData, &target));
+    }
+    if is_anc {
+        let fd = rustix::fs::openat(
+            &place.parent,
+            place.kernel_name(),
+            oflags(flags) | OFlags::NOCTTY | nofollow(&place),
+            Mode::empty(),
+        )?;
+        return Ok(installed(fd, flags));
     }
     Ok(Reply::Continue)
 }
@@ -810,7 +870,7 @@ pub(crate) fn casefold_check(
                 .or_else(|_| {
                     rustix::fs::unlinkat(&place.parent, place.kernel_name(), AtFlags::REMOVEDIR)
                 });
-            let target = place.parent_path.join(std::ffi::OsStr::from_bytes(name));
+            let target = place.parent_path.join(OsStr::from_bytes(name));
             return Err(refuse(ctx, call, Operation::WriteCreate, &target));
         }
     }

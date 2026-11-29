@@ -586,8 +586,10 @@ impl<N: NetworkPolicy> Sandbox<N> {
     ///
     /// On macOS the kernel reports every denial to the system log and the
     /// recorder follows it for the ones this sandbox's profile tagged. On Linux
-    /// the broker that judges the host protection policies records its own
-    /// refusals. Start it before the work whose denials are wanted and call
+    /// the broker records the refusals it judges — writes, network, and
+    /// directory reads by default, plus regular-file `file-read-data` denials
+    /// when [`SandboxConfigBuilder::audit_file_read_denials`](crate::SandboxConfigBuilder::audit_file_read_denials)
+    /// is enabled. Start it before the work whose denials are wanted and call
     /// [`DenialRecorder::finish`] after it.
     ///
     /// Anywhere else this fails with [`Error::UnsupportedSetting`] rather than

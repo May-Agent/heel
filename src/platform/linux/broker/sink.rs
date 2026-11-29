@@ -1,10 +1,11 @@
 //! Where the broker reports what it refused.
 //!
 //! Landlock reports its denials to the kernel audit log, which an unprivileged
-//! process cannot read. The broker sees every denial of the host protection
-//! policies itself, so it records them here under the operation names the macOS
-//! profile reports, and [`DenialRecorder`](crate::DenialRecorder) hands them to
-//! the caller.
+//! process cannot read. The broker records the refusals it judges (writes,
+//! network, directory reads, and regular-file reads when
+//! [`SandboxConfigBuilder::audit_file_read_denials`](crate::SandboxConfigBuilder::audit_file_read_denials)
+//! is enabled) under the operation names the macOS profile reports, and
+//! [`DenialRecorder`](crate::DenialRecorder) hands them to the caller.
 
 use std::ffi::CStr;
 use std::path::Path;

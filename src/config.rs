@@ -363,6 +363,7 @@ pub struct SandboxConfigData {
     write_denylist: Option<WriteDenylist>,
     inode_pool: InodePool,
     broker_sync_wake_up: bool,
+    audit_file_read_denials: bool,
     process_isolation: ProcessIsolation,
     env_passthrough: Vec<String>,
     limits: ResourceLimits,
@@ -508,6 +509,14 @@ impl SandboxConfigData {
     /// calling task's CPU.
     pub fn broker_sync_wake_up(&self) -> bool {
         self.broker_sync_wake_up
+    }
+
+    /// Whether the Linux broker also intercepts non-directory read-only opens
+    /// so regular-file read denials are recorded.
+    ///
+    /// Ignored on macOS and Windows.
+    pub fn audit_file_read_denials(&self) -> bool {
+        self.audit_file_read_denials
     }
 
     /// How the Linux backend isolates and tears down the sandbox's process tree.
@@ -765,6 +774,7 @@ impl Default for SandboxConfigBuilder<DenyAll> {
                 write_denylist: None,
                 inode_pool: InodePool::default(),
                 broker_sync_wake_up: true,
+                audit_file_read_denials: false,
                 process_isolation: ProcessIsolation::default(),
                 env_passthrough: Vec::new(),
                 limits: ResourceLimits::default(),
@@ -939,6 +949,22 @@ impl<N: NetworkPolicy, I> SandboxConfigBuilder<N, I> {
     /// whether it pays is a property of the machine and the build.
     pub fn broker_sync_wake_up(mut self, enabled: bool) -> Self {
         self.data.broker_sync_wake_up = enabled;
+        self
+    }
+
+    /// Whether the Linux broker also intercepts non-directory read-only opens
+    /// (`false` by default). Ignored on macOS and Windows.
+    ///
+    /// On Linux, Landlock enforces [`ReadDenylist`] for all file reads in the
+    /// kernel without seccomp. By default the broker intercepts write/mutating
+    /// opens and `O_DIRECTORY` opens, keeping ancestor directories listable via
+    /// `opendir`/`read_dir` and recording write, network, and directory-read
+    /// denials. Setting this to `true` also intercepts non-directory `O_RDONLY`
+    /// opens so regular-file `file-read-data` denials appear in
+    /// [`Sandbox::record_denials`](crate::Sandbox::record_denials) and raw
+    /// `open(ancestor_dir, O_RDONLY)` without `O_DIRECTORY` is also brokered.
+    pub fn audit_file_read_denials(mut self, enabled: bool) -> Self {
+        self.data.audit_file_read_denials = enabled;
         self
     }
 
@@ -1260,5 +1286,14 @@ mod tests {
             subreaper.data().process_isolation(),
             ProcessIsolation::Subreaper
         );
+    }
+
+    #[test]
+    fn audit_file_read_denials_defaults_to_false_and_can_be_configured() {
+        assert!(!SandboxConfig::new().data().audit_file_read_denials());
+        let audited = SandboxConfig::builder()
+            .audit_file_read_denials(true)
+            .build();
+        assert!(audited.data().audit_file_read_denials());
     }
 }
