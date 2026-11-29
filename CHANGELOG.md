@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.4](https://github.com/May-Agent/heel/compare/heel-v0.10.3...heel-v0.10.4) - 2026-11-29
+
+### Other
+
+- *(linux)* bypass seccomp for non-directory read opens by default
+- *(linux)* resolve clippy lints in broker hot path
+- *(linux)* optimize seccomp broker hot path
+
 ## [0.10.3](https://github.com/May-Agent/heel/compare/heel-v0.10.2...heel-v0.10.3) - 2026-11-29
 
 ### Added
