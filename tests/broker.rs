@@ -649,7 +649,7 @@ async fn the_sandbox_cannot_get_around_the_broker() {
 async fn denials_name_every_operation_and_path() {
     let probe = probe();
     let (_guard, root) = home(&[".ssh/id_ed25519", ".zshrc"]);
-    let sandbox = start(protected(DenyAll, &root, &probe)).await;
+    let sandbox = start(protected(DenyAll, &root, &probe).audit_file_read_denials(true)).await;
     let recorder = sandbox.record_denials().await.unwrap();
 
     let secret = root.join(".ssh/id_ed25519");
@@ -677,6 +677,194 @@ async fn denials_name_every_operation_and_path() {
                 .iter()
                 .any(|d| d.operation == operation && d.target == path.display().to_string()),
             "no {operation} denial for {}: {denials:#?}",
+            path.display()
+        );
+    }
+}
+
+#[tokio::test]
+async fn default_read_coverage_enforces_file_reads_in_landlock_and_brokers_directories_and_mutations()
+ {
+    let probe = probe();
+    let (_guard, root) = home(&[".ssh/id_ed25519", ".zshrc", "scratch/plain"]);
+    let secret = root.join(".ssh/id_ed25519");
+    let secret_dir = root.join(".ssh");
+    let link_file = root.join("scratch/link-secret");
+    let link_dir = root.join("scratch/link-ssh");
+    std::os::unix::fs::symlink(&secret, &link_file).unwrap();
+    std::os::unix::fs::symlink(&secret_dir, &link_dir).unwrap();
+    let agent = root.join("scratch/agent.sock");
+    let _agent = std::os::unix::net::UnixListener::bind(&agent).unwrap();
+
+    let sandbox = start(
+        protected(AllowAll, &root, &probe)
+            .read_denylist(ReadDenylist::credentials().home(&root).socket(&agent)),
+    )
+    .await;
+    let recorder = sandbox.record_denials().await.unwrap();
+
+    // Regular-file reads of denied targets (direct and via symlink) are refused
+    // by Landlock in the kernel without entering the broker.
+    assert_errno(
+        &ask(&sandbox, &probe, &["read", secret.to_str().unwrap()]).await,
+        EACCES,
+        "direct denied file read",
+    );
+    assert_errno(
+        &ask(&sandbox, &probe, &["read", link_file.to_str().unwrap()]).await,
+        EACCES,
+        "symlink denied file read",
+    );
+    assert_eq!(
+        ask(
+            &sandbox,
+            &probe,
+            &["read", root.join("scratch/plain").to_str().unwrap()],
+        )
+        .await,
+        "ok",
+        "ordinary file read",
+    );
+
+    // Ancestor directories stay listable through the broker's O_DIRECTORY trap.
+    assert_eq!(
+        ask(&sandbox, &probe, &["open-dir", root.to_str().unwrap()]).await,
+        "ok",
+        "open-dir on ancestor directory",
+    );
+    let listed = sh(&sandbox, &format!("ls '{}'", root.display())).await;
+    assert!(listed.status.success(), "{}", text(&listed));
+    assert!(
+        stdout(&listed).contains("scratch"),
+        "ancestor listing missed scratch: {}",
+        stdout(&listed)
+    );
+
+    // Directory-read denials (direct and via symlink), writes, and network
+    // denials still pass through the broker and are recorded.
+    assert_errno(
+        &ask(
+            &sandbox,
+            &probe,
+            &["open-dir", secret_dir.to_str().unwrap()],
+        )
+        .await,
+        EACCES,
+        "direct denied directory open",
+    );
+    assert_errno(
+        &ask(&sandbox, &probe, &["open-dir", link_dir.to_str().unwrap()]).await,
+        EACCES,
+        "symlink denied directory open",
+    );
+    let created = root.join(".bashrc");
+    let existing = root.join(".zshrc");
+    for (what, args) in [
+        ("create", vec!["create", created.to_str().unwrap()]),
+        ("write", vec!["write", existing.to_str().unwrap()]),
+        ("unlink", vec!["unlink", existing.to_str().unwrap()]),
+        ("chmod", vec!["chmod", existing.to_str().unwrap()]),
+        (
+            "connect-unix",
+            vec!["connect-unix", agent.to_str().unwrap()],
+        ),
+    ] {
+        assert_errno(&ask(&sandbox, &probe, &args).await, EACCES, what);
+    }
+
+    let denials = recorder.finish().await.unwrap();
+    for (operation, path) in [
+        ("file-read-data", &secret_dir),
+        ("file-write-create", &created),
+        ("file-write-data", &existing),
+        ("file-write-unlink", &existing),
+        ("file-write-mode", &existing),
+        ("network-outbound", &agent),
+    ] {
+        assert!(
+            denials
+                .iter()
+                .any(|d| d.operation == operation && d.target == path.display().to_string()),
+            "no {operation} denial for {}: {denials:#?}",
+            path.display()
+        );
+    }
+    assert!(
+        !denials
+            .iter()
+            .any(|d| d.operation == "file-read-data" && d.target == secret.display().to_string()),
+        "regular-file O_RDONLY should bypass the broker by default: {denials:#?}",
+    );
+}
+
+#[tokio::test]
+async fn audit_file_read_denials_covers_fast_path_symlinks_dangling_targets_and_raw_ancestor_opens()
+{
+    let probe = probe();
+    let (_guard, root) = home(&[".ssh/id_ed25519", "scratch/plain"]);
+    let secret = root.join(".ssh/id_ed25519");
+    let missing = root.join(".ssh/missing");
+    let link_secret = root.join("scratch/link-secret");
+    let link_missing = root.join("scratch/link-missing");
+    std::os::unix::fs::symlink(&secret, &link_secret).unwrap();
+    std::os::unix::fs::symlink(&missing, &link_missing).unwrap();
+
+    let sandbox = start(protected(DenyAll, &root, &probe).audit_file_read_denials(true)).await;
+    let recorder = sandbox.record_denials().await.unwrap();
+
+    // Fast path: absolute symlink-following read of denied file and symlink to it.
+    assert_errno(
+        &ask(&sandbox, &probe, &["read", secret.to_str().unwrap()]).await,
+        EACCES,
+        "fast-path direct read",
+    );
+    assert_errno(
+        &ask(&sandbox, &probe, &["read", link_secret.to_str().unwrap()]).await,
+        EACCES,
+        "fast-path symlink read",
+    );
+    // Slow-path fallback: dangling symlink into denied directory (`openat2` gets ENOENT).
+    assert_errno(
+        &ask(&sandbox, &probe, &["read", link_missing.to_str().unwrap()]).await,
+        EACCES,
+        "dangling symlink into denied dir",
+    );
+    // `openat2` read of denied file.
+    assert_errno(
+        &ask(
+            &sandbox,
+            &probe,
+            &["openat2-open", secret.to_str().unwrap(), "0"],
+        )
+        .await,
+        EACCES,
+        "openat2 read of denied file",
+    );
+    // Raw `open(ancestor_dir, O_RDONLY)` without `O_DIRECTORY` is brokered in audit mode.
+    assert_eq!(
+        ask(&sandbox, &probe, &["open", root.to_str().unwrap(), "0"]).await,
+        "ok",
+        "raw O_RDONLY open of ancestor directory",
+    );
+    // Ordinary file read still succeeds.
+    assert_eq!(
+        ask(
+            &sandbox,
+            &probe,
+            &["read", root.join("scratch/plain").to_str().unwrap()],
+        )
+        .await,
+        "ok",
+        "ordinary file read",
+    );
+
+    let denials = recorder.finish().await.unwrap();
+    for path in [&secret, &missing] {
+        assert!(
+            denials
+                .iter()
+                .any(|d| d.operation == "file-read-data" && d.target == path.display().to_string()),
+            "no file-read-data denial for {}: {denials:#?}",
             path.display()
         );
     }
@@ -1428,7 +1616,7 @@ async fn numbers_name_nothing_of_the_embedders(sentinels: &Sentinels) {
     let probe = probe();
     let (_guard, root) = home(&[".ssh/id_ed25519", ".zshrc"]);
     std::fs::write(root.join("scratch/target"), "t").unwrap();
-    let sandbox = start(protected(DenyAll, &root, &probe)).await;
+    let sandbox = start(protected(DenyAll, &root, &probe).audit_file_read_denials(true)).await;
     let recorder = sandbox.record_denials().await.unwrap();
     let at = |name: &str| root.join(name).to_str().unwrap().to_owned();
     let target = at("scratch/target");
@@ -1921,7 +2109,7 @@ async fn a_flood_of_refusals_while_the_subscriber_is_stuck_delays_nothing_and_is
     let secret = root.join(".ssh/id_ed25519");
     let file = root.join("scratch/file");
     std::fs::write(&file, "x").unwrap();
-    let sandbox = start(protected(DenyAll, &root, &probe)).await;
+    let sandbox = start(protected(DenyAll, &root, &probe).audit_file_read_denials(true)).await;
 
     // The thread that emits takes the first refusal and sticks in the
     // subscriber; the queue behind it fills, and the rest cannot be held.
@@ -2022,7 +2210,7 @@ async fn a_descendant_served_after_its_parent_command_exited_is_still_heard() {
     let probe = probe();
     let (_guard, root) = home(&[".ssh/id_ed25519"]);
     let secret = root.join(".ssh/id_ed25519");
-    let sandbox = start(protected(DenyAll, &root, &probe)).await;
+    let sandbox = start(protected(DenyAll, &root, &probe).audit_file_read_denials(true)).await;
     let go = root.join("scratch/go");
     let _ns_pid = spawn_orphaned_descendant_in_sandbox(
         &sandbox,

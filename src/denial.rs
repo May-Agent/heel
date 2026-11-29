@@ -4,7 +4,10 @@
 //! log, as a process name and an operation with nothing that names the profile.
 //! The profile therefore tags each of its denials with a message unique to the
 //! sandbox, and [`DenialRecorder`] follows the system log for that tag. On Linux
-//! the broker that judges the host protection policies records its own refusals.
+//! the broker records the refusals it judges (writes, network, directory reads,
+//! and regular-file reads when
+//! [`SandboxConfigBuilder::audit_file_read_denials`](crate::SandboxConfigBuilder::audit_file_read_denials)
+//! is enabled).
 //!
 //! Recording is a property of the platform, not of the sandbox: a platform whose
 //! kernel reports denials nowhere, or nowhere a process can follow, answers
@@ -109,8 +112,10 @@ pub use recorder::DenialRecorder;
 /// Collects the denials the broker of one sandbox records.
 ///
 /// Landlock reports its denials to the audit log, which an unprivileged process
-/// cannot read, so the broker records the refusals of the host protection
-/// policies itself.
+/// cannot read, so the broker records the refusals it judges (writes, network,
+/// directory reads, and regular-file reads when
+/// [`SandboxConfigBuilder::audit_file_read_denials`](crate::SandboxConfigBuilder::audit_file_read_denials)
+/// is enabled).
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct DenialRecorder {

@@ -274,7 +274,8 @@ impl Guard {
                 .any(|root| path_starts_with_bytes(dir, root))
     }
 
-    /// Whether any denial is configured, so that opens that only read matter.
+    /// Whether a read denylist is configured, so that brokered read-only opens
+    /// and unix-socket restrictions apply.
     pub(crate) fn watches_reads(&self) -> bool {
         self.reads_denied
     }

@@ -266,14 +266,27 @@ pub(crate) const WRITE_OPEN_FLAGS: u32 = (libc::O_WRONLY
     | libc::O_TRUNC
     | (libc::O_TMPFILE & !libc::O_DIRECTORY)) as u32;
 
+/// Which read-only `open`/`openat` calls the seccomp filter routes to the broker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadCoverage {
+    /// No read denylist: only write-flagged opens enter the broker.
+    None,
+    /// Default with a read denylist: Landlock enforces file reads in the kernel;
+    /// the broker traps `WRITE_OPEN_FLAGS | O_DIRECTORY` so ancestor directories
+    /// stay listable and directory-read denials are recorded.
+    Directories,
+    /// Audit mode: every `open`/`openat` enters the broker so non-directory
+    /// `file-read-data` denials are also recorded.
+    All,
+}
+
 /// Which calls the program sends to the broker.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Coverage {
     /// Serve file creation, removal and metadata calls, and `bind`.
     pub files: bool,
-    /// Also serve opens that only read, so that every denial of a read is seen
-    /// and the directories above a denied path can be listed.
-    pub reads: bool,
+    /// Which read-only `open`/`openat` calls enter the broker when `files` is set.
+    pub reads: ReadCoverage,
 }
 
 /// Build the program. `connect` is served in every mode.
@@ -286,14 +299,20 @@ pub(crate) fn build(coverage: Coverage) -> Result<Vec<sock_filter>> {
             S::Bind if coverage.files => Action::Notify,
             S::Bind => continue,
             _ if !coverage.files => continue,
-            S::Open if !coverage.reads => Action::NotifyIfFlags {
-                argument: 1,
-                mask: WRITE_OPEN_FLAGS,
-            },
-            S::Openat if !coverage.reads => Action::NotifyIfFlags {
-                argument: 2,
-                mask: WRITE_OPEN_FLAGS,
-            },
+            S::Open | S::Openat => {
+                let argument = if syscall == S::Open { 1 } else { 2 };
+                match coverage.reads {
+                    ReadCoverage::None => Action::NotifyIfFlags {
+                        argument,
+                        mask: WRITE_OPEN_FLAGS,
+                    },
+                    ReadCoverage::Directories => Action::NotifyIfFlags {
+                        argument,
+                        mask: WRITE_OPEN_FLAGS | (libc::O_DIRECTORY as u32),
+                    },
+                    ReadCoverage::All => Action::Notify,
+                }
+            }
             _ => Action::Notify,
         };
         let number = u32::try_from(number)
@@ -417,7 +436,7 @@ mod tests {
 
     const EVERYTHING: Coverage = Coverage {
         files: true,
-        reads: true,
+        reads: ReadCoverage::All,
     };
 
     #[test]
@@ -473,15 +492,31 @@ mod tests {
     fn without_a_read_denylist_only_opens_that_write_are_notified() {
         let program = build(Coverage {
             files: true,
-            reads: false,
+            reads: ReadCoverage::None,
         })
         .unwrap();
-        let mut read_only = [0u64; 6];
-        read_only[2] = (libc::O_RDONLY | libc::O_CLOEXEC) as u64;
-        assert_eq!(
-            verdict(&program, libc::SYS_openat, read_only),
-            libc::SECCOMP_RET_ALLOW
-        );
+        for flags in [
+            libc::O_RDONLY | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_DIRECTORY,
+        ] {
+            let mut args = [0u64; 6];
+            args[2] = flags as u64;
+            assert_eq!(
+                verdict(&program, libc::SYS_openat, args),
+                libc::SECCOMP_RET_ALLOW,
+                "openat flags {flags:#x}"
+            );
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut open_args = [0u64; 6];
+                open_args[1] = flags as u64;
+                assert_eq!(
+                    verdict(&program, libc::SYS_open, open_args),
+                    libc::SECCOMP_RET_ALLOW,
+                    "open flags {flags:#x}"
+                );
+            }
+        }
         for flags in [
             libc::O_WRONLY,
             libc::O_RDWR,
@@ -505,10 +540,105 @@ mod tests {
     }
 
     #[test]
+    fn directory_read_coverage_notifies_write_and_directory_opens_only() {
+        let program = build(Coverage {
+            files: true,
+            reads: ReadCoverage::Directories,
+        })
+        .unwrap();
+        for flags in [
+            libc::O_RDONLY,
+            libc::O_RDONLY | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NOFOLLOW,
+            libc::O_PATH,
+        ] {
+            let mut openat_args = [0u64; 6];
+            openat_args[2] = flags as u64;
+            assert_eq!(
+                verdict(&program, libc::SYS_openat, openat_args),
+                libc::SECCOMP_RET_ALLOW,
+                "openat flags {flags:#x}"
+            );
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut open_args = [0u64; 6];
+                open_args[1] = flags as u64;
+                assert_eq!(
+                    verdict(&program, libc::SYS_open, open_args),
+                    libc::SECCOMP_RET_ALLOW,
+                    "open flags {flags:#x}"
+                );
+            }
+        }
+        for flags in [
+            libc::O_RDONLY | libc::O_DIRECTORY,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            libc::O_PATH | libc::O_DIRECTORY,
+            libc::O_WRONLY,
+            libc::O_RDWR,
+            libc::O_CREAT,
+            libc::O_TRUNC,
+            libc::O_TMPFILE,
+        ] {
+            let mut openat_args = [0u64; 6];
+            openat_args[2] = flags as u64;
+            assert_eq!(
+                verdict(&program, libc::SYS_openat, openat_args),
+                libc::SECCOMP_RET_USER_NOTIF,
+                "openat flags {flags:#x}"
+            );
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut open_args = [0u64; 6];
+                open_args[1] = flags as u64;
+                assert_eq!(
+                    verdict(&program, libc::SYS_open, open_args),
+                    libc::SECCOMP_RET_USER_NOTIF,
+                    "open flags {flags:#x}"
+                );
+            }
+        }
+        assert_eq!(
+            verdict(&program, libc::SYS_openat2, [0; 6]),
+            libc::SECCOMP_RET_USER_NOTIF,
+            "openat2 keeps its flags in memory"
+        );
+    }
+
+    #[test]
+    fn all_read_coverage_notifies_every_open() {
+        let program = build(EVERYTHING).unwrap();
+        for flags in [
+            libc::O_RDONLY,
+            libc::O_RDONLY | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_DIRECTORY,
+            libc::O_WRONLY,
+        ] {
+            let mut openat_args = [0u64; 6];
+            openat_args[2] = flags as u64;
+            assert_eq!(
+                verdict(&program, libc::SYS_openat, openat_args),
+                libc::SECCOMP_RET_USER_NOTIF,
+                "openat flags {flags:#x}"
+            );
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut open_args = [0u64; 6];
+                open_args[1] = flags as u64;
+                assert_eq!(
+                    verdict(&program, libc::SYS_open, open_args),
+                    libc::SECCOMP_RET_USER_NOTIF,
+                    "open flags {flags:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_connect_only_program_leaves_the_filesystem_alone() {
         let program = build(Coverage {
             files: false,
-            reads: false,
+            reads: ReadCoverage::None,
         })
         .unwrap();
         assert_eq!(
@@ -539,7 +669,7 @@ mod tests {
     fn file_setattr_is_refused() {
         let program = build(Coverage {
             files: true,
-            reads: false,
+            reads: ReadCoverage::None,
         })
         .unwrap();
         assert_eq!(
