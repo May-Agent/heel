@@ -42,7 +42,7 @@ const EV_EXITED: u8 = 3;
 const EV_ACK: u8 = 4;
 const EV_ERR: u8 = 5;
 #[cfg(target_os = "linux")]
-const EV_ERR_UNSHARE: u8 = 6;
+const EV_ERR_USERNS: u8 = 6;
 
 #[cfg(target_os = "linux")]
 const APPARMOR_USERNS_PATH: &str = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
@@ -320,7 +320,7 @@ impl Runner {
                 }
                 let _ = child.kill();
                 let _ = child.wait();
-                if let LinuxHandshakeError::Unshare {
+                if let LinuxHandshakeError::Userns {
                     errno: libc::EACCES,
                     ..
                 } = &err
@@ -1337,7 +1337,7 @@ fn apparmor_restricts_unprivileged_userns() -> bool {
 
 #[cfg(target_os = "linux")]
 enum LinuxHandshakeError {
-    Unshare { errno: i32, message: String },
+    Userns { errno: i32, message: String },
     Io(io::Error),
 }
 
@@ -1345,7 +1345,7 @@ enum LinuxHandshakeError {
 impl std::fmt::Display for LinuxHandshakeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unshare { message, .. } => f.write_str(message),
+            Self::Userns { message, .. } => f.write_str(message),
             Self::Io(err) => err.fmt(f),
         }
     }
@@ -1444,11 +1444,11 @@ fn read_linux_handshake(
     let mut body = vec![0u8; len];
     let mut clone = sock.try_clone()?;
     clone.read_exact(&mut body)?;
-    if body.first() == Some(&EV_ERR_UNSHARE) && body.len() >= 5 {
+    if body.first() == Some(&EV_ERR_USERNS) && body.len() >= 5 {
         let errno = i32::from_le_bytes(body[1..5].try_into().unwrap_or_default());
         let message = read_len_str(&body[5..])
             .unwrap_or_else(|| io::Error::from_raw_os_error(errno).to_string());
-        return Err(LinuxHandshakeError::Unshare { errno, message });
+        return Err(LinuxHandshakeError::Userns { errno, message });
     }
     parse_handshake_frame(&body)?;
     let fixed_ids = match &body[5..] {

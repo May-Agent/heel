@@ -51,7 +51,7 @@ const EV_EXITED: u8 = 3;
 const EV_ACK: u8 = 4;
 const EV_ERR: u8 = 5;
 #[cfg(target_os = "linux")]
-const EV_ERR_UNSHARE: u8 = 6;
+const EV_ERR_USERNS: u8 = 6;
 
 const STDIO_INHERIT: u8 = 0;
 const STDIO_NULL: u8 = 1;
@@ -1230,17 +1230,11 @@ mod linux_ns {
         // SAFETY: `getuid` and `getgid` are pure queries with no preconditions.
         let (uid, gid) = unsafe { (getuid(), getgid()) };
 
-        // SAFETY: single-threaded process unsharing user, mount and PID namespaces.
-        if unsafe { unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID) } != 0 {
-            let err = io::Error::last_os_error();
-            let mut msg = vec![EV_ERR_UNSHARE];
-            msg.extend_from_slice(&err.raw_os_error().unwrap_or(0).to_le_bytes());
-            push_str(&mut msg, &err.to_string());
-            let _ = send_frame(&mut control, &msg);
-            return ExitCode::FAILURE;
-        }
-
         let setup: io::Result<c_int> = (|| {
+            // SAFETY: single-threaded process unsharing user, mount and PID namespaces.
+            if unsafe { unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
             std::fs::write("/proc/self/setgroups", "deny\n")?;
             std::fs::write("/proc/self/uid_map", format!("{uid} {uid} 1\n"))?;
             std::fs::write("/proc/self/gid_map", format!("{gid} {gid} 1\n"))?;
@@ -1255,7 +1249,8 @@ mod linux_ns {
 
         match setup {
             Err(err) => {
-                let mut msg = vec![EV_ERR];
+                let mut msg = vec![EV_ERR_USERNS];
+                msg.extend_from_slice(&err.raw_os_error().unwrap_or(0).to_le_bytes());
                 push_str(&mut msg, &err.to_string());
                 let _ = send_frame(&mut control, &msg);
                 ExitCode::FAILURE
@@ -1272,7 +1267,8 @@ mod linux_ns {
                 let proc_fd = match mount_private_proc() {
                     Ok(fd) => fd,
                     Err(err) => {
-                        let mut msg = vec![EV_ERR];
+                        let mut msg = vec![EV_ERR_USERNS];
+                        msg.extend_from_slice(&err.raw_os_error().unwrap_or(0).to_le_bytes());
                         push_str(&mut msg, &format!("mounting /proc in pid_ns failed: {err}"));
                         let _ = send_frame(&mut control, &msg);
                         return ExitCode::FAILURE;
