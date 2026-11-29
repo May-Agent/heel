@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.3](https://github.com/May-Agent/heel/compare/heel-v0.10.2...heel-v0.10.3) - 2026-11-29
+
+### Added
+
+- *(linux)* add explicit subreaper process isolation mode without user namespaces
+
+### Fixed
+
+- *(linux)* classify AppArmor EACCES across userns bootstrap steps
+
 ## [0.10.2](https://github.com/May-Agent/heel/compare/heel-v0.10.1...heel-v0.10.2) - 2026-11-28
 
 ### Added
