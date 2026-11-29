@@ -20,6 +20,7 @@
 //! panics: the embedder's panic hook would run on a thread whose descriptor
 //! numbers it knows nothing about.
 
+use std::cell::Cell;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
@@ -35,11 +36,11 @@ use super::diag::Diagnostic;
 use super::filter::{Syscall, WRITE_OPEN_FLAGS};
 use super::home::Context;
 use super::net;
-use super::notify::Reply;
+use super::notify::{PathBytes, Reply};
 use super::pool::Kind;
-use super::resolve::{self, AT_FDCWD, Base, Caller, Place};
+use super::resolve::{self, AT_FDCWD, Base, Caller, FollowedStat, Place};
 use super::sink::Operation;
-use super::table;
+use super::table::{self, StackPath};
 
 /// A failed call, as the errno the caller sees.
 #[derive(Clone, Copy, Debug)]
@@ -100,16 +101,14 @@ impl Call<'_> {
 /// Serve one call.
 pub(crate) fn serve(ctx: &Context, call: &Call<'_>) -> Out {
     use Syscall as S;
-    let _held = ctx.shared().hold_for(call.syscall);
-    if makes_files(call) {
-        apply_umask(call.caller)?;
-    }
     match call.syscall {
-        S::Open => open(ctx, call, AT_FDCWD, 0, 1, 2, ResolveFlags::empty()),
-        S::Openat => open(ctx, call, call.fd(0), 1, 2, 3, ResolveFlags::empty()),
+        // Opens decide whether they need `rename_lock` after checking flags:
+        // read-only opens stay lock-free on the common `Reply::Continue` path.
+        S::Open => return open(ctx, call, AT_FDCWD, 0, 1, 2, ResolveFlags::empty()),
+        S::Openat => return open(ctx, call, call.fd(0), 1, 2, 3, ResolveFlags::empty()),
         S::Creat => {
             let flags = (libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC) as u32;
-            open_with(
+            return open_with(
                 ctx,
                 call,
                 AT_FDCWD,
@@ -117,9 +116,15 @@ pub(crate) fn serve(ctx: &Context, call: &Call<'_>) -> Out {
                 flags,
                 call.word(1),
                 ResolveFlags::empty(),
-            )
+            );
         }
-        S::Openat2 => open_how(ctx, call),
+        S::Openat2 => return open_how(ctx, call),
+        S::Connect => return net::connect(ctx, call),
+        _ => {}
+    }
+    let _held = ctx.shared().hold_for(call.syscall);
+    match call.syscall {
+        S::Open | S::Openat | S::Creat | S::Openat2 | S::Connect => unreachable!(),
         S::Mkdir => mkdir(ctx, call, AT_FDCWD, 0, 1),
         S::Mkdirat => mkdir(ctx, call, call.fd(0), 1, 2),
         S::Mknod => mknod(ctx, call, AT_FDCWD, 0, 1, 2),
@@ -206,29 +211,25 @@ pub(crate) fn serve(ctx: &Context, call: &Call<'_>) -> Out {
             };
             utime(ctx, call, Times::Timespecs, subject, 2)
         }
-        S::Connect => net::connect(ctx, call),
         S::Bind => net::bind(ctx, call),
     }
 }
 
-/// Whether the call can create a file, and so is subject to the file creation
-/// mask. Reading the mask costs a read of `/proc`, so the calls that cannot
-/// create anything do not pay for it.
-fn makes_files(call: &Call<'_>) -> bool {
-    use Syscall as S;
-    let creating = |flags: u64| flags & (libc::O_CREAT | libc::O_TMPFILE) as u64 != 0;
-    match call.syscall {
-        S::Creat | S::Mkdir | S::Mkdirat | S::Mknod | S::Mknodat | S::Bind | S::Openat2 => true,
-        S::Open => creating(call.args[1]),
-        S::Openat => creating(call.args[2]),
-        _ => false,
-    }
+thread_local! {
+    /// Cached file creation mask of this worker thread (which called
+    /// `unshare(CLONE_FS)` at startup), avoiding redundant `umask(2)` syscalls.
+    static WORKER_UMASK: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
 /// Make this thread's file creation mask the caller's.
-fn apply_umask(caller: &Caller<'_>) -> Result<(), Errno> {
+pub(crate) fn apply_umask(caller: &Caller<'_>) -> Result<(), Errno> {
     let umask = caller.status()?.umask;
-    rustix::process::umask(Mode::from_bits_truncate(umask));
+    WORKER_UMASK.with(|cached| {
+        if cached.get() != Some(umask) {
+            rustix::process::umask(Mode::from_bits_truncate(umask));
+            cached.set(Some(umask));
+        }
+    });
     Ok(())
 }
 
@@ -247,7 +248,7 @@ pub(crate) fn refuse(ctx: &Context, call: &Call<'_>, operation: Operation, targe
 }
 
 /// Read the path in argument `index`.
-fn path_argument(call: &Call<'_>, index: usize) -> Result<Vec<u8>, Errno> {
+fn path_argument(call: &Call<'_>, index: usize) -> Result<PathBytes, Errno> {
     Ok(call.caller.read_path(call.address(index))?)
 }
 
@@ -311,10 +312,19 @@ fn open_how(ctx: &Context, call: &Call<'_>) -> Out {
     if !(24..=4096).contains(&size) {
         return Err(Errno(libc::EINVAL));
     }
-    let how = call.caller.read_bytes(call.address(2), size)?;
-    if how[24.min(size)..].iter().any(|&byte| byte != 0) {
-        return Err(Errno(libc::E2BIG));
-    }
+    let mut stack_how = [0u8; 24];
+    let heap_how;
+    let how: &[u8] = if size == 24 {
+        call.caller
+            .read_bytes_into(call.address(2), &mut stack_how)?;
+        &stack_how
+    } else {
+        heap_how = call.caller.read_bytes(call.address(2), size)?;
+        if heap_how[24..].iter().any(|&byte| byte != 0) {
+            return Err(Errno(libc::E2BIG));
+        }
+        &heap_how
+    };
     let word = |at: usize| u64::from_ne_bytes(how[at..at + 8].try_into().unwrap_or_default());
     let resolve = ResolveFlags::from_bits_retain(word(16));
     open_with(
@@ -351,6 +361,11 @@ fn open_with(
 /// An open that only reads. The kernel and Landlock decide it, except that a
 /// read of a credential store is refused here so it is recorded, and a directory
 /// above one is opened here, because Landlock grants it nothing to list.
+///
+/// The common `Reply::Continue` path runs without acquiring `rename_lock`
+/// because Landlock enforces the kernel open; only the rare ancestor-directory
+/// open acquires `read_lock` and re-resolves before opening in the broker's
+/// unrestricted domain.
 fn open_read(
     ctx: &Context,
     call: &Call<'_>,
@@ -386,13 +401,35 @@ fn open_read(
         return Err(refuse(ctx, call, Operation::ReadData, &target));
     }
     if is_anc {
-        let fd = rustix::fs::openat(
-            &place.parent,
-            place.kernel_name(),
-            oflags(flags) | OFlags::NOCTTY | nofollow(&place),
-            Mode::empty(),
-        )?;
-        return Ok(installed(fd, flags));
+        let _held = shared.read_lock();
+        let Ok(mut place) =
+            resolve::resolve(call.caller, Base::Dirfd(dirfd), &bytes, resolve_flags)
+        else {
+            return Ok(Reply::Continue);
+        };
+        if flags & libc::O_NOFOLLOW as u32 == 0 {
+            match resolve::follow(call.caller, place, resolve_flags) {
+                Ok(followed) => place = followed,
+                Err(_) => return Ok(Reply::Continue),
+            }
+        }
+        let target = place.target();
+        let (denied, is_anc) = {
+            let g = shared.guard();
+            (g.read_denied(&target), g.is_ancestor(&target))
+        };
+        if denied {
+            return Err(refuse(ctx, call, Operation::ReadData, &target));
+        }
+        if is_anc {
+            let fd = rustix::fs::openat(
+                &place.parent,
+                place.kernel_name(),
+                oflags(flags) | OFlags::NOCTTY | nofollow(&place),
+                Mode::empty(),
+            )?;
+            return Ok(installed(fd, flags));
+        }
     }
     Ok(Reply::Continue)
 }
@@ -412,9 +449,12 @@ fn nofollow(place: &Place) -> OFlags {
 }
 
 fn installed(fd: OwnedFd, flags: u32) -> Reply {
+    let writable =
+        (flags & libc::O_PATH as u32 == 0) && (flags & (libc::O_WRONLY | libc::O_RDWR) as u32 != 0);
     Reply::Fd {
         fd,
         cloexec: flags & libc::O_CLOEXEC as u32 != 0,
+        writable,
     }
 }
 
@@ -428,13 +468,18 @@ fn open_write(
     resolve_flags: ResolveFlags,
 ) -> Out {
     let shared = ctx.shared();
+    let _held = shared.read_lock();
     let bytes = path_argument(call, path)?;
     let mut place = resolve::resolve(call.caller, Base::Dirfd(dirfd), &bytes, resolve_flags)?;
     let creating = flags & libc::O_CREAT as u32 != 0;
     let exclusive = creating && flags & libc::O_EXCL as u32 != 0;
-    if flags & libc::O_NOFOLLOW as u32 == 0 && !exclusive {
-        place = resolve::follow(call.caller, place, resolve_flags)?;
-    }
+    let followed = if flags & libc::O_NOFOLLOW as u32 == 0 && !exclusive {
+        let (next, stat) = resolve::follow_with_stat(call.caller, place, resolve_flags)?;
+        place = next;
+        stat
+    } else {
+        FollowedStat::Unchecked
+    };
     let target = place.target();
     let operation = if creating {
         Operation::WriteCreate
@@ -445,7 +490,12 @@ fn open_write(
         return Err(refuse(ctx, call, operation, &target));
     }
 
-    let exists = match place.stat() {
+    let stat_result = match followed {
+        FollowedStat::Present(stat) => Ok(stat),
+        FollowedStat::Missing => Err(io::Error::from_raw_os_error(libc::ENOENT)),
+        FollowedStat::Unchecked => place.stat(),
+    };
+    let exists = match stat_result {
         Ok(stat) => {
             {
                 let g = shared.guard();
@@ -513,6 +563,10 @@ fn open_write(
         return Ok(installed(fd, flags));
     }
 
+    if creating && !exists {
+        apply_umask(call.caller)?;
+    }
+
     let fd = rustix::fs::openat(
         &place.parent,
         place.kernel_name(),
@@ -555,7 +609,7 @@ fn terminal_of(stat: &str) -> Option<i64> {
 /// Whether the caller's controlling terminal is the one `/dev/tty` means in this
 /// process, so the broker does not hand it a terminal it is not attached to.
 fn same_terminal(caller: &Caller<'_>) -> Result<bool, Errno> {
-    let theirs = std::fs::read_to_string(format!("/proc/{}/stat", caller.tid))?;
+    let theirs = std::fs::read_to_string(StackPath::proc_stat(caller.tid))?;
     caller.still_valid()?;
     let ours = std::fs::read_to_string("/proc/thread-self/stat")?;
     Ok(match (terminal_of(&theirs), terminal_of(&ours)) {
@@ -573,6 +627,7 @@ fn open_tmpfile(
     mode: u32,
     resolve_flags: ResolveFlags,
 ) -> Out {
+    let _held = ctx.shared().read_lock();
     let mut bytes = path_argument(call, path)?;
     bytes.extend_from_slice(b"/.");
     let place = resolve::resolve(call.caller, Base::Dirfd(dirfd), &bytes, resolve_flags)?;
@@ -590,6 +645,7 @@ fn open_tmpfile(
             return Err(EACCES);
         }
     }
+    apply_umask(call.caller)?;
     let fd = rustix::fs::openat(
         &place.parent,
         ".",
@@ -607,7 +663,7 @@ fn has_default_acl(parent: &OwnedFd) -> bool {
     let path = table::thread_fd_path(parent);
     let mut probe: [u8; 0] = [];
     matches!(
-        rustix::fs::getxattr(path, "system.posix_acl_default", &mut probe),
+        rustix::fs::getxattr(path.as_c_str(), "system.posix_acl_default", &mut probe),
         Ok(size) if size > 0
     )
 }
@@ -674,11 +730,16 @@ fn settle(
         bits |= libc::S_ISGID;
     }
     let path = table::thread_fd_path(held);
-    rustix::fs::chmodat(CWD, &path, Mode::from_bits_truncate(bits), AtFlags::empty())?;
+    rustix::fs::chmodat(
+        CWD,
+        path.as_c_str(),
+        Mode::from_bits_truncate(bits),
+        AtFlags::empty(),
+    )?;
     if setgid {
         rustix::fs::chownat(
             CWD,
-            &path,
+            path.as_c_str(),
             None,
             Gid::from_raw(parent.st_gid).into(),
             AtFlags::empty(),
@@ -690,7 +751,7 @@ fn settle(
     };
     rustix::fs::utimensat(
         CWD,
-        &path,
+        path.as_c_str(),
         &Timestamps {
             last_access: now,
             last_modification: now,
@@ -731,13 +792,12 @@ pub(crate) fn casefold_check(
     place: &Place,
     created: &Stat,
 ) -> Result<(), Errno> {
-    let denied: Vec<Vec<u8>> = ctx
-        .shared()
-        .guard()
-        .denied_names(&place.parent_path)
-        .to_vec();
-    for name in &denied {
-        if name.as_slice() == place.name.as_slice() {
+    let denied = ctx.shared().guard().denied_names(&place.parent_path);
+    if denied.is_empty() {
+        return Ok(());
+    }
+    for name in denied {
+        if name.as_slice() == place.name() {
             continue;
         }
         let Ok(stat) =
@@ -778,6 +838,7 @@ fn mkdir(ctx: &Context, call: &Call<'_>, dirfd: i32, path: usize, mode: usize) -
         casefold_check(ctx, call, &place, &stat)?;
         return Ok(Reply::Value(0));
     }
+    apply_umask(call.caller)?;
     rustix::fs::mkdirat(&place.parent, place.kernel_name(), mode_of(mode))?;
     if let Ok(stat) = place.stat() {
         casefold_check(ctx, call, &place, &stat)?;
@@ -818,6 +879,7 @@ fn mknod(
         casefold_check(ctx, call, &place, &stat)?;
         return Ok(Reply::Value(0));
     }
+    apply_umask(call.caller)?;
     rustix::fs::mknodat(
         &place.parent,
         place.kernel_name(),
@@ -844,7 +906,7 @@ fn symlink(ctx: &Context, call: &Call<'_>, target: usize, dirfd: i32, path: usiz
             return Err(EACCES);
         }
     }
-    rustix::fs::symlinkat(contents.as_slice(), &place.parent, place.kernel_name())?;
+    rustix::fs::symlinkat(&*contents, &place.parent, place.kernel_name())?;
     if let Ok(stat) = place.stat() {
         casefold_check(ctx, call, &place, &stat)?;
     }
@@ -877,7 +939,7 @@ fn link(ctx: &Context, call: &Call<'_>, old: (i32, usize), new: (i32, usize), fl
         check_source(ctx, call, &path, &stat)?;
         rustix::fs::linkat(
             CWD,
-            table::thread_fd_path(&held),
+            table::thread_fd_path(&held).as_c_str(),
             &destination.parent,
             destination.kernel_name(),
             AtFlags::SYMLINK_FOLLOW,
@@ -890,18 +952,24 @@ fn link(ctx: &Context, call: &Call<'_>, old: (i32, usize), new: (i32, usize), fl
             ResolveFlags::empty(),
         )?;
         let follow = flags & AT_SYMLINK_FOLLOW != 0;
-        if follow {
-            source = resolve::follow(call.caller, source, ResolveFlags::empty())?;
-        }
-        let stat = rustix::fs::statat(
-            &source.parent,
-            source.kernel_name(),
-            if follow {
-                AtFlags::empty()
-            } else {
-                AtFlags::SYMLINK_NOFOLLOW
-            },
-        )?;
+        let stat = if follow {
+            let (next, followed) =
+                resolve::follow_with_stat(call.caller, source, ResolveFlags::empty())?;
+            source = next;
+            match followed {
+                FollowedStat::Present(stat) => stat,
+                FollowedStat::Missing => return Err(Errno(libc::ENOENT)),
+                FollowedStat::Unchecked => {
+                    rustix::fs::statat(&source.parent, source.kernel_name(), AtFlags::empty())?
+                }
+            }
+        } else {
+            rustix::fs::statat(
+                &source.parent,
+                source.kernel_name(),
+                AtFlags::SYMLINK_NOFOLLOW,
+            )?
+        };
         check_source(ctx, call, &source.target(), &stat)?;
         rustix::fs::linkat(
             &source.parent,
@@ -998,12 +1066,17 @@ fn unlink(ctx: &Context, call: &Call<'_>, dirfd: i32, path: usize, flags: u32) -
 fn truncate(ctx: &Context, call: &Call<'_>) -> Out {
     let shared = ctx.shared();
     let place = place_of(call, AT_FDCWD, 0, ResolveFlags::empty())?;
-    let place = resolve::follow(call.caller, place, ResolveFlags::empty())?;
+    let (place, followed) = resolve::follow_with_stat(call.caller, place, ResolveFlags::empty())?;
     let target = place.target();
     if shared.guard().write_denied(&target) {
         return Err(refuse(ctx, call, Operation::WriteData, &target));
     }
-    if let Ok(stat) = place.stat()
+    let stat = match followed {
+        FollowedStat::Present(stat) => Some(stat),
+        FollowedStat::Missing => None,
+        FollowedStat::Unchecked => place.stat().ok(),
+    };
+    if let Some(stat) = stat
         && shared.guard().inode_denied(identity(&stat))
     {
         return Err(refuse(ctx, call, Operation::WriteData, &target));
@@ -1065,7 +1138,7 @@ struct Held {
 }
 
 impl Held {
-    fn proc_path(&self) -> String {
+    fn proc_path(&self) -> StackPath {
         table::thread_fd_path(&self.fd)
     }
 
@@ -1150,7 +1223,12 @@ fn chmod(ctx: &Context, call: &Call<'_>, subject: Subject, mode: u32) -> Out {
             libc::EOPNOTSUPP
         }));
     }
-    rustix::fs::chmodat(CWD, held.proc_path(), mode_of(mode), AtFlags::empty())?;
+    rustix::fs::chmodat(
+        CWD,
+        held.proc_path().as_c_str(),
+        mode_of(mode),
+        AtFlags::empty(),
+    )?;
     Ok(Reply::Value(0))
 }
 
@@ -1171,7 +1249,13 @@ fn chown(ctx: &Context, call: &Call<'_>, subject: Subject, ids: usize) -> Out {
             AtFlags::SYMLINK_NOFOLLOW,
         )?,
         (None, true) => return Err(Errno(libc::EBADF)),
-        (_, false) => rustix::fs::chownat(CWD, held.proc_path(), user, group, AtFlags::empty())?,
+        (_, false) => rustix::fs::chownat(
+            CWD,
+            held.proc_path().as_c_str(),
+            user,
+            group,
+            AtFlags::empty(),
+        )?,
     }
     Ok(Reply::Value(0))
 }
@@ -1203,7 +1287,8 @@ fn read_times(call: &Call<'_>, kind: Times, index: usize) -> Result<Timestamps, 
         Times::Timespecs | Times::Timevals => 32,
         Times::Utime => 16,
     };
-    let bytes = call.caller.read_bytes(address, length)?;
+    let mut bytes = [0u8; 32];
+    call.caller.read_bytes_into(address, &mut bytes[..length])?;
     let word = |at: usize| i64::from_ne_bytes(bytes[at..at + 8].try_into().unwrap_or_default());
     let stamp = |seconds: i64, fraction: i64| rustix::fs::Timespec {
         tv_sec: seconds,
@@ -1237,7 +1322,12 @@ fn utime(ctx: &Context, call: &Call<'_>, kind: Times, subject: Subject, times: u
         )?,
         (None, true) => return Err(Errno(libc::EBADF)),
         (_, false) => {
-            rustix::fs::utimensat(CWD, held.proc_path(), &timestamps, AtFlags::empty())?;
+            rustix::fs::utimensat(
+                CWD,
+                held.proc_path().as_c_str(),
+                &timestamps,
+                AtFlags::empty(),
+            )?;
         }
     }
     Ok(Reply::Value(0))
@@ -1252,7 +1342,7 @@ enum XattrArgs {
     Struct,
 }
 
-fn xattr_name(call: &Call<'_>, index: usize) -> Result<Vec<u8>, Errno> {
+fn xattr_name(call: &Call<'_>, index: usize) -> Result<PathBytes, Errno> {
     let name = call.caller.read_path(call.address(index))?;
     if name.is_empty() || name.len() >= XATTR_NAME_MAX {
         return Err(Errno(libc::ERANGE));
@@ -1279,7 +1369,8 @@ fn set_xattr(ctx: &Context, call: &Call<'_>, subject: Subject, args: XattrArgs) 
             if usize_ < 16 {
                 return Err(Errno(libc::EINVAL));
             }
-            let header = call.caller.read_bytes(call.address(4), 16)?;
+            let mut header = [0u8; 16];
+            call.caller.read_bytes_into(call.address(4), &mut header)?;
             let value_address = u64::from_ne_bytes(header[0..8].try_into().unwrap_or_default());
             let size = u32::from_ne_bytes(header[8..12].try_into().unwrap_or_default()) as usize;
             let flags = u32::from_ne_bytes(header[12..16].try_into().unwrap_or_default());
@@ -1298,8 +1389,8 @@ fn set_xattr(ctx: &Context, call: &Call<'_>, subject: Subject, args: XattrArgs) 
         return Err(Errno(libc::EPERM));
     }
     rustix::fs::setxattr(
-        held.proc_path(),
-        name.as_slice(),
+        held.proc_path().as_c_str(),
+        &*name,
         &value,
         XattrFlags::from_bits_retain(flags),
     )?;
@@ -1312,6 +1403,6 @@ fn remove_xattr(ctx: &Context, call: &Call<'_>, subject: Subject, name: usize) -
     if held.is_symlink() {
         return Err(Errno(libc::EPERM));
     }
-    rustix::fs::removexattr(held.proc_path(), name.as_slice())?;
+    rustix::fs::removexattr(held.proc_path().as_c_str(), &*name)?;
     Ok(Reply::Value(0))
 }

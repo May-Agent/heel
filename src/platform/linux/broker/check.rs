@@ -149,6 +149,29 @@ fn collect_linked(tree: &Path, into: &mut HashSet<InodeId>) {
     }
 }
 
+/// Whether `path` equals `prefix` or lies beneath `prefix` on a path-component
+/// boundary, avoiding component-by-component `Path::starts_with` iteration.
+fn path_starts_with_bytes(path: &Path, prefix: &Path) -> bool {
+    let mut path_bytes = path.as_os_str().as_bytes();
+    let mut prefix_bytes = prefix.as_os_str().as_bytes();
+    while prefix_bytes.len() > 1 && prefix_bytes.ends_with(b"/") {
+        prefix_bytes = &prefix_bytes[..prefix_bytes.len() - 1];
+    }
+    while path_bytes.len() > 1 && path_bytes.ends_with(b"/") {
+        path_bytes = &path_bytes[..path_bytes.len() - 1];
+    }
+    if prefix_bytes.is_empty() {
+        return true;
+    }
+    if prefix_bytes == b"/" {
+        return path_bytes.starts_with(b"/");
+    }
+    if !path_bytes.starts_with(prefix_bytes) {
+        return false;
+    }
+    path_bytes.len() == prefix_bytes.len() || path_bytes[prefix_bytes.len()] == b'/'
+}
+
 impl Guard {
     /// Build the guard for a configuration.
     ///
@@ -234,14 +257,21 @@ impl Guard {
     /// positive sandbox policy.
     pub(crate) fn can_write(&self, path: &Path) -> bool {
         self.writable_file_system
-            || self.writable_dirs.iter().any(|dir| path.starts_with(dir))
+            || self
+                .writable_dirs
+                .iter()
+                .any(|dir| path_starts_with_bytes(path, dir))
             || self.writable_files.iter().any(|file| file == path)
     }
 
     /// Whether entries may be created, unlinked or renamed inside `dir` under
     /// the positive sandbox policy.
     pub(crate) fn can_modify_dir(&self, dir: &Path) -> bool {
-        self.writable_file_system || self.writable_dirs.iter().any(|root| dir.starts_with(root))
+        self.writable_file_system
+            || self
+                .writable_dirs
+                .iter()
+                .any(|root| path_starts_with_bytes(dir, root))
     }
 
     /// Whether any denial is configured, so that opens that only read matter.
@@ -251,20 +281,29 @@ impl Guard {
 
     /// Whether `path` is below a credential store.
     pub(crate) fn read_denied(&self, path: &Path) -> bool {
-        self.read_trees.iter().any(|tree| path.starts_with(tree))
+        self.read_trees
+            .iter()
+            .any(|tree| path_starts_with_bytes(path, tree))
     }
 
     /// Whether the name `path` may not be created, changed or given to
     /// something else.
     pub(crate) fn write_denied(&self, path: &Path) -> bool {
-        if self.pool_dirs.iter().any(|dir| path.starts_with(dir)) {
+        if self
+            .pool_dirs
+            .iter()
+            .any(|dir| path_starts_with_bytes(path, dir))
+        {
             return true;
         }
         if !self.writes_denied {
             return false;
         }
         let rules = &self.write;
-        rules.trees.iter().any(|tree| path.starts_with(tree))
+        rules
+            .trees
+            .iter()
+            .any(|tree| path_starts_with_bytes(path, tree))
             || rules
                 .patterns
                 .iter()
@@ -291,7 +330,7 @@ impl Guard {
 
     /// Whether `id` is a file with another name in a denied tree.
     pub(crate) fn inode_denied(&self, id: InodeId) -> bool {
-        self.inodes.contains(&id)
+        !self.inodes.is_empty() && self.inodes.contains(&id)
     }
 
     /// Whether `path` is a directory above a denied path.
@@ -314,11 +353,12 @@ impl Guard {
             return false;
         }
         self.socket_paths.iter().any(|socket| socket == path)
-            || id.is_some_and(|id| self.socket_inodes.contains(&id))
+            || (!self.socket_inodes.is_empty()
+                && id.is_some_and(|id| self.socket_inodes.contains(&id)))
             || self
                 .runtime_dir
                 .as_deref()
-                .is_some_and(|dir| path.starts_with(dir))
+                .is_some_and(|dir| path_starts_with_bytes(path, dir))
     }
 
     /// Whether abstract unix sockets are off limits: they have no path to check
@@ -362,7 +402,11 @@ impl WriteRules {
     /// Whether an exemption leaves `path` alone for `pattern`; it narrows only
     /// the patterns that may start anywhere.
     fn exempted(&self, pattern: &Pattern, path: &Path) -> bool {
-        pattern.is_anywhere() && self.exempt.iter().any(|dir| path.starts_with(dir))
+        pattern.is_anywhere()
+            && self
+                .exempt
+                .iter()
+                .any(|dir| path_starts_with_bytes(path, dir))
     }
 }
 
@@ -381,6 +425,33 @@ mod tests {
             .into_parts();
         let plan = crate::platform::linux::landlock_rules::plan(&data);
         Guard::new(&data, &plan, HashSet::new(), Vec::new()).unwrap()
+    }
+
+    #[test]
+    fn path_starts_with_bytes_respects_component_boundaries() {
+        for (path, prefix, expected) in [
+            ("/foo", "/foo", true),
+            ("/foo/bar", "/foo", true),
+            ("/foo/bar/baz", "/foo", true),
+            ("/foobar", "/foo", false),
+            ("/foo", "/foo/bar", false),
+            ("/foo/", "/foo", true),
+            ("/foo", "/foo/", true),
+            ("/foo/bar", "/foo/", true),
+            ("/foobar", "/foo/", false),
+            ("/", "/", true),
+            ("/foo", "/", true),
+            ("/foo/bar", "/", true),
+            ("relative", "/", false),
+            ("", "/foo", false),
+            ("/foo", "", true),
+        ] {
+            assert_eq!(
+                path_starts_with_bytes(Path::new(path), Path::new(prefix)),
+                expected,
+                "path={path:?} prefix={prefix:?}"
+            );
+        }
     }
 
     #[test]
