@@ -232,6 +232,12 @@ pub struct CommonArgs {
     #[arg(long, value_enum)]
     pub isolation: Option<Isolation>,
 
+    /// Process isolation mode on Linux (`namespace` or `subreaper`).
+    ///
+    /// Ignored on macOS and Windows.
+    #[arg(long = "process-isolation", value_enum)]
+    pub process_isolation: Option<ProcessIsolationArg>,
+
     #[command(flatten)]
     pub security: SecurityArgs,
 
@@ -417,6 +423,28 @@ pub enum Isolation {
     /// The process runs with the invoking user's full access; only IPC,
     /// process tracking and limits remain.
     Host,
+}
+
+/// How the Linux backend isolates and tears down a sandbox's process tree.
+///
+/// Ignored on macOS and Windows.
+#[derive(ValueEnum, Clone, Copy, Default, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProcessIsolationArg {
+    /// Persistent Linux user, mount and PID namespaces.
+    #[default]
+    Namespace,
+    /// Host-namespace subreaper without creating user, mount or PID namespaces.
+    Subreaper,
+}
+
+impl From<ProcessIsolationArg> for heel::ProcessIsolation {
+    fn from(arg: ProcessIsolationArg) -> Self {
+        match arg {
+            ProcessIsolationArg::Namespace => Self::Namespace,
+            ProcessIsolationArg::Subreaper => Self::Subreaper,
+        }
+    }
 }
 
 /// Which network policy to apply.
@@ -619,5 +647,26 @@ mod tests {
             panic!("a grant without a path must be rejected");
         };
         assert!(error.to_string().contains("expected PATH=MODE"), "{error}");
+    }
+
+    #[test]
+    fn process_isolation_flag_parses_namespace_and_subreaper() {
+        let cli = Cli::try_parse_from([
+            "heel",
+            "run",
+            "--process-isolation",
+            "subreaper",
+            "/bin/sh",
+            "-c",
+            "echo ok",
+        ])
+        .expect("parses");
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run");
+        };
+        assert_eq!(
+            args.common.process_isolation,
+            Some(ProcessIsolationArg::Subreaper)
+        );
     }
 }

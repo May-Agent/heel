@@ -141,6 +141,7 @@ fn build<N: NetworkPolicy, I>(
         .security(config.security.clone())
         .limits(config.limits.clone())
         .priority(config.priority)
+        .process_isolation(config.process_isolation)
         .grants(paths.grants.iter().cloned())
         .env_passthroughs(config.env_passthroughs.iter().cloned())
         .filesystem_strict(config.isolation.filesystem_strict())

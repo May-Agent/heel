@@ -626,3 +626,29 @@ async fn namespace_returns_unprivileged_userns_restricted_under_apparmor() {
     );
     assert!(msg.contains("ProcessIsolation::Subreaper"), "{msg}");
 }
+
+#[test]
+fn cli_process_isolation_subreaper_runs_command_in_host_pid_namespace() {
+    let host_pid_ns = std::fs::read_link("/proc/self/ns/pid").expect("host pid ns");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_heel"))
+        .args([
+            "run",
+            "--network",
+            "deny",
+            "--process-isolation",
+            "subreaper",
+            "--",
+            "/bin/sh",
+            "-c",
+            "readlink /proc/self/ns/pid",
+        ])
+        .output()
+        .expect("heel runs");
+    assert!(
+        output.status.success(),
+        "heel run --process-isolation subreaper failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let child_pid_ns = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    assert_eq!(child_pid_ns, host_pid_ns.to_string_lossy());
+}
