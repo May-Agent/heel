@@ -455,7 +455,10 @@ impl<'a> Caller<'a> {
             }
         })?;
         self.still_valid()?;
-        Ok(fd)
+        Ok(reanchor_to_host_mount(
+            fd,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        ))
     }
 
     /// An `O_PATH` descriptor on descriptor `fd` of the task, whatever it is.
@@ -478,7 +481,47 @@ impl<'a> Caller<'a> {
             }
         })?;
         self.still_valid()?;
-        Ok(opened)
+        Ok(reanchor_to_host_mount(
+            opened,
+            OFlags::PATH | OFlags::CLOEXEC,
+        ))
+    }
+}
+
+/// Re-open a non-`procfs` `O_PATH` handle through the broker's mount namespace
+/// when it resolves to the same `(st_dev, st_ino)`.
+///
+/// Opening `/proc/<tid>/cwd` or `/proc/<tid>/fd/<n>` yields a handle pinned to
+/// the sandboxed task's cloned mount namespace (`CLONE_NEWNS`), while resolving
+/// an absolute path starts from the broker's mount namespace. `renameat2` and
+/// `linkat` return `EXDEV` whenever their two directory handles sit on
+/// different `vfsmount` instances, even when both name the same directory.
+fn reanchor_to_host_mount(fd: OwnedFd, flags: OFlags) -> OwnedFd {
+    if on_procfs(&fd).unwrap_or(true) {
+        return fd;
+    }
+    let Ok(orig) = rustix::fs::fstat(&fd) else {
+        return fd;
+    };
+    let Ok(path) = real_path(&fd) else {
+        return fd;
+    };
+    let Ok(reopened) = rustix::fs::openat2(
+        CWD,
+        &path,
+        flags,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    ) else {
+        return fd;
+    };
+    let Ok(same) = rustix::fs::fstat(&reopened) else {
+        return fd;
+    };
+    if orig.st_dev == same.st_dev && orig.st_ino == same.st_ino {
+        reopened
+    } else {
+        fd
     }
 }
 
