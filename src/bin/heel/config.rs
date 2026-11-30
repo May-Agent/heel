@@ -4,13 +4,15 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use heel::{
-    Access, CpuPriority, Grant, IoPriority, NiceLevel, PathRequest, ProcessPriority, ResolvedPath,
-    ResourceLimits, SecurityConfig, SecurityOverrides, VenvBackend, VenvConfig,
+    Access, CpuPriority, Grant, IoPriority, NiceLevel, PathRequest, ProcessIsolation,
+    ProcessPriority, ResolvedPath, ResourceLimits, SecurityConfig, SecurityOverrides, VenvBackend,
+    VenvConfig,
 };
 use serde::Deserialize;
 
 use crate::cli::{
-    CommonArgs, GrantArg, IoPriorityArg, Isolation, NetworkMode, PythonArgs, VenvBackendArg,
+    CommonArgs, GrantArg, IoPriorityArg, Isolation, NetworkMode, ProcessIsolationArg, PythonArgs,
+    VenvBackendArg,
 };
 use crate::error::{CliError, CliResult};
 
@@ -30,6 +32,8 @@ pub struct FileConfig {
     pub audit_log: Option<PathBuf>,
     /// Isolation level.
     pub isolation: Option<Isolation>,
+    /// Process isolation mode on Linux (`namespace` or `subreaper`).
+    pub process_isolation: Option<ProcessIsolationArg>,
     /// Security toggles layered onto the isolation level's preset.
     pub security: SecurityOverrides,
     /// Paths the sandbox may use, each mapped to its access mode.
@@ -100,6 +104,7 @@ pub struct MergedConfig {
     pub allow_domains: Vec<String>,
     pub audit_log: Option<PathBuf>,
     pub isolation: Isolation,
+    pub process_isolation: ProcessIsolation,
     pub security: SecurityConfig,
     pub grants: Vec<GrantArg>,
     pub limits: ResourceLimits,
@@ -191,6 +196,11 @@ pub fn merge_config(file: FileConfig, cli: &CommonArgs) -> CliResult<MergedConfi
         allow_domains,
         audit_log,
         isolation,
+        process_isolation: cli
+            .process_isolation
+            .or(file.process_isolation)
+            .unwrap_or_default()
+            .into(),
         security,
         grants: merge_grants(file.grants, cli),
         limits: merge_limits(&file.limits, cli),
@@ -992,5 +1002,17 @@ mod tests {
             ),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn process_isolation_merges_file_and_cli() {
+        let file: FileConfig = toml::from_str("process-isolation = \"subreaper\"\n").expect("toml");
+        let merged = merge_config(file, &common_args(&[])).expect("merges");
+        assert_eq!(merged.process_isolation, ProcessIsolation::Subreaper);
+
+        let file: FileConfig = toml::from_str("process-isolation = \"subreaper\"\n").expect("toml");
+        let cli = common_args(&["--process-isolation", "namespace"]);
+        let merged = merge_config(file, &cli).expect("merges");
+        assert_eq!(merged.process_isolation, ProcessIsolation::Namespace);
     }
 }
