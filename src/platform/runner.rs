@@ -1265,7 +1265,8 @@ pub(crate) fn read_cred_pid(sock: &UnixStream) -> io::Result<u32> {
     msg.msg_iov = &raw mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = cmsg_buf.as_mut_ptr().cast();
-    msg.msg_controllen = space;
+    // `msg_controllen` is `usize` on glibc and `socklen_t` (`u32`) on musl.
+    msg.msg_controllen = space as _;
 
     loop {
         // SAFETY: `msg` buffers outlive `recvmsg`.
@@ -1393,7 +1394,8 @@ fn read_linux_handshake(
         msg.msg_iov = &raw mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = cmsg_buf.as_mut_ptr().cast();
-        msg.msg_controllen = space;
+        // `msg_controllen` is `usize` on glibc and `socklen_t` (`u32`) on musl.
+        msg.msg_controllen = space as _;
         // SAFETY: `msg` buffers outlive `recvmsg`.
         let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &raw mut msg, libc::MSG_CMSG_CLOEXEC) };
         if n < 0 {

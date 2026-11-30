@@ -245,7 +245,9 @@ fn namespace_clone_rules() -> Result<Vec<SeccompRule>> {
 /// `TIOCSTI` and `TIOCLINUX` push input into, or take over, a terminal the
 /// sandboxed process may share with its parent shell.
 fn terminal_injection_rules() -> Result<Vec<SeccompRule>> {
-    [libc::TIOCSTI, libc::TIOCLINUX]
+    // `TIOCSTI`/`TIOCLINUX` are `c_ulong` on glibc and `c_int` on musl.
+    #[allow(clippy::unnecessary_cast, clippy::cast_sign_loss)]
+    [libc::TIOCSTI as u64, libc::TIOCLINUX as u64]
         .into_iter()
         .map(|request| rule(&[(1, request)]))
         .collect()
