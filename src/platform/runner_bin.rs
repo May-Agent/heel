@@ -142,11 +142,17 @@ const SIGTTIN: c_int = 21;
 const SIGTTOU: c_int = 22;
 const SIG_DFL: usize = 0;
 
+/// `ioctl(2)` request argument width: `c_int` on Linux musl, `c_ulong` on glibc and Darwin.
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+type IoctlReq = c_int;
+#[cfg(not(all(target_os = "linux", target_env = "musl")))]
+type IoctlReq = c_ulong;
+
 /// `<sys/ttycom.h>` (`_IO('t', 97)`) on Darwin; `<asm-generic/ioctls.h>` on Linux.
 #[cfg(target_os = "macos")]
-const TIOCSCTTY: c_ulong = 0x2000_7461;
+const TIOCSCTTY: IoctlReq = 0x2000_7461;
 #[cfg(target_os = "linux")]
-const TIOCSCTTY: c_ulong = 0x540E;
+const TIOCSCTTY: IoctlReq = 0x540E;
 
 #[cfg(target_os = "macos")]
 const SIG_BLOCK: c_int = 1;
@@ -231,9 +237,9 @@ struct SigAction {
 #[repr(C)]
 struct SigAction {
     sa_handler: usize,
-    sa_flags: c_ulong,
-    sa_restorer: usize,
     sa_mask: SigSet,
+    sa_flags: c_int,
+    sa_restorer: usize,
 }
 
 unsafe extern "C" {
@@ -241,7 +247,7 @@ unsafe extern "C" {
     fn close(fd: c_int) -> c_int;
     fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
     fn setsid() -> c_int;
-    fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    fn ioctl(fd: c_int, request: IoctlReq, ...) -> c_int;
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn kill(pid: c_int, sig: c_int) -> c_int;
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
@@ -278,7 +284,7 @@ unsafe extern "C" {
     fn sandbox_extension_release(extension_handle: i64) -> c_int;
 
     #[cfg(target_os = "linux")]
-    fn poll(fds: *mut linux_ev::PollFd, nfds: c_uint, timeout: c_int) -> c_int;
+    fn poll(fds: *mut linux_ev::PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
     #[cfg(target_os = "linux")]
     fn signalfd(fd: c_int, mask: *const SigSet, flags: c_int) -> c_int;
     #[cfg(target_os = "linux")]
@@ -302,9 +308,20 @@ unsafe extern "C" {
         data: *const c_void,
     ) -> c_int;
     #[cfg(target_os = "linux")]
-    fn prctl(option: c_int, arg2: c_ulong, arg3: c_ulong, arg4: c_ulong, arg5: c_ulong) -> c_int;
+    fn prctl(option: c_int, ...) -> c_int;
     #[cfg(target_os = "linux")]
     fn syscall(num: c_long, ...) -> c_long;
+}
+
+/// Typed wrapper around Linux's variadic `prctl(2)` for two-argument operations.
+///
+/// # Safety
+/// `option` and `arg2` must form a valid `prctl` operation for the calling thread.
+#[cfg(target_os = "linux")]
+unsafe fn linux_prctl(option: c_int, arg2: c_ulong) -> c_int {
+    // SAFETY: caller upholds `prctl` preconditions; all trailing arguments are
+    // passed as `c_ulong` (`unsigned long`) matching the Linux ABI.
+    unsafe { prctl(option, arg2, 0 as c_ulong, 0 as c_ulong, 0 as c_ulong) }
 }
 
 fn reset_sigchld_default() -> io::Result<()> {
@@ -317,9 +334,9 @@ fn reset_sigchld_default() -> io::Result<()> {
     #[cfg(target_os = "linux")]
     let act = SigAction {
         sa_handler: SIG_DFL,
+        sa_mask: SigSet::empty(),
         sa_flags: 0,
         sa_restorer: 0,
-        sa_mask: SigSet::empty(),
     };
     // SAFETY: `act` is initialized with `SIG_DFL` and `sigaction` on `SIGCHLD` is valid.
     if unsafe { sigaction(SIGCHLD, &raw const act, std::ptr::null_mut()) } != 0 {
@@ -1261,8 +1278,8 @@ mod linux_ns {
                 // piped commands inside the container see `ENXIO` on `/dev/tty`.
                 unsafe {
                     let _ = setsid();
-                    let _ = prctl(PR_SET_PDEATHSIG, SIGKILL as c_ulong, 0, 0, 0);
-                    let _ = prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
+                    let _ = linux_prctl(PR_SET_PDEATHSIG, SIGKILL as c_ulong);
+                    let _ = linux_prctl(PR_SET_DUMPABLE, 1);
                 }
                 let proc_fd = match mount_private_proc() {
                     Ok(fd) => fd,
@@ -1317,10 +1334,10 @@ mod linux_ns {
                 if setsid() == -1 {
                     return Err(io::Error::last_os_error());
                 }
-                if prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0 {
+                if linux_prctl(PR_SET_CHILD_SUBREAPER, 1) != 0 {
                     return Err(io::Error::last_os_error());
                 }
-                let _ = prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
+                let _ = linux_prctl(PR_SET_DUMPABLE, 1);
             }
             Ok(())
         })();
@@ -1474,7 +1491,7 @@ mod linux_ns {
             // SAFETY: inside nested PID 1; detach any inherited controlling terminal.
             unsafe {
                 let _ = setsid();
-                let _ = prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
+                let _ = linux_prctl(PR_SET_DUMPABLE, 1);
             }
             let proc_fd = match mount_private_proc() {
                 Ok(fd) => fd,
@@ -1776,7 +1793,7 @@ mod supervise_mode {
             return ExitCode::FAILURE;
         };
         // SAFETY: setting child subreaper before spawning the supervised command.
-        if unsafe { prctl(linux_ns::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
+        if unsafe { linux_prctl(linux_ns::PR_SET_CHILD_SUBREAPER, 1) } != 0 {
             return ExitCode::FAILURE;
         }
         let Ok(watcher) = Watcher::new(control.as_raw_fd()) else {
@@ -2128,7 +2145,7 @@ fn handle_spawn(
             }
             let _ = signal(SIGCHLD, SIG_DFL);
             let _ = signal(SIGPIPE, SIG_DFL);
-            let _ = prctl(linux_ns::PR_SET_DUMPABLE, 1, 0, 0, 0);
+            let _ = linux_prctl(linux_ns::PR_SET_DUMPABLE, 1);
 
             let marker = 1u8;
             if write(cred_raw, (&raw const marker).cast(), 1) != 1 {
@@ -2172,7 +2189,7 @@ fn handle_spawn(
             apply_limits_and_priority(&limits, nice, io_policy)?;
 
             if let Some(rfd) = ruleset_raw {
-                if prctl(linux_ns::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                if linux_prctl(linux_ns::PR_SET_NO_NEW_PRIVS, 1) != 0 {
                     return Err(io::Error::last_os_error());
                 }
                 if syscall(linux_ns::SYS_LANDLOCK_RESTRICT_SELF, rfd, 0 as c_uint) != 0 {
@@ -2182,10 +2199,10 @@ fn handle_spawn(
             }
 
             if let Some(bsock) = broker_raw {
-                if prctl(linux_ns::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                if linux_prctl(linux_ns::PR_SET_NO_NEW_PRIVS, 1) != 0 {
                     return Err(io::Error::last_os_error());
                 }
-                let _ = prctl(linux_ns::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+                let _ = linux_prctl(linux_ns::PR_SET_CHILD_SUBREAPER, 1);
                 let prog = linux_ns::SockFprog {
                     len: notif_prog.len() as u16,
                     filter: notif_prog.as_ptr(),
@@ -2209,7 +2226,7 @@ fn handle_spawn(
             }
 
             if !filter_progs.is_empty() {
-                if prctl(linux_ns::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                if linux_prctl(linux_ns::PR_SET_NO_NEW_PRIVS, 1) != 0 {
                     return Err(io::Error::last_os_error());
                 }
                 for filter_prog in &filter_progs {

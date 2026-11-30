@@ -285,13 +285,17 @@ impl HostRules {
                 pattern,
                 format!("(regex #\"{}\")", quote_regex(&pattern.regex(true))),
             ));
-            // `.git/hooks` is held in place by `.git`, and `.git` by nothing a
-            // table can name, so every proper prefix is guarded too.
+            // `.git/hooks` and `.git/config` are held in place by `.git`, and
+            // `.git` by nothing a table can name, so every proper prefix is
+            // guarded too.
             for parent in pattern.guarded_parents() {
-                anywhere_parents.push(guard(
+                let clause = guard(
                     pattern,
                     format!("(regex #\"{}\")", quote_regex(&parent.regex(false))),
-                ));
+                );
+                if !anywhere_parents.contains(&clause) {
+                    anywhere_parents.push(clause);
+                }
             }
         }
 
@@ -1342,7 +1346,7 @@ mod tests {
     }
 
     #[test]
-    fn the_hooks_rule_is_narrowed_by_an_exemption_and_nothing_else_is() {
+    fn the_git_rules_are_narrowed_by_an_exemption_and_nothing_else_is() {
         let home = tempfile::tempdir().expect("tempdir");
         let clones = tempfile::tempdir().expect("tempdir");
         let (data, _dir) = prepared_config(
@@ -1356,11 +1360,38 @@ mod tests {
         );
         let profile = generate_profile(&data, None).unwrap();
         let clones = std::fs::canonicalize(clones.path()).unwrap();
+        let home_root = std::fs::canonicalize(home.path()).unwrap();
 
-        assert!(profile.contains(&format!(
-            "(deny file-write* (require-all (regex #\"/\\.git/hooks(/|$)\") (require-not (subpath \"{}\")))",
-            clones.display()
-        )));
+        for pattern in [
+            r"/\.git/hooks(/|$)",
+            r"/\.git/config(/|$)",
+            r"/\.git/modules(/[^/]+)*/hooks(/|$)",
+            r"/\.git/modules(/[^/]+)*/config(/|$)",
+        ] {
+            assert!(
+                profile.contains(&format!(
+                    "(deny file-write* (require-all (regex #\"{pattern}\") (require-not (subpath \"{}\")))",
+                    clones.display()
+                )),
+                "missing exemption for {pattern}:\n{profile}"
+            );
+        }
+        for parent in [r"/\.git$", r"/\.git/modules$", r"/\.git/modules/[^/]*$"] {
+            assert!(
+                profile.contains(&format!(
+                    "(deny file-write-unlink (require-all (regex #\"{parent}\") (require-not (subpath \"{}\")))",
+                    clones.display()
+                )),
+                "missing unlink exemption for {parent}:\n{profile}"
+            );
+        }
+        assert!(
+            profile.contains(&format!(
+                "(deny file-write* (subpath \"{}/.zshrc\")",
+                home_root.display()
+            )),
+            "home-anchored rules must not be narrowed by an exemption:\n{profile}"
+        );
         assert!(
             !profile.contains(&format!("(subpath \"{}\") (with message", clones.display())),
             "an exemption must not turn into a rule of its own"

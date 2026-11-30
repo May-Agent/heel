@@ -35,6 +35,8 @@ jobs:
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
       # Mint a short-lived crates.io token from the GitHub OIDC identity
       # instead of a stored CARGO_REGISTRY_TOKEN (trusted publishing is
       # configured per crate on crates.io).
@@ -143,14 +145,19 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            toolchain_targets: x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            toolchain_targets: aarch64-unknown-linux-gnu, aarch64-unknown-linux-musl
           - os: macos-latest
             target: aarch64-apple-darwin
+            toolchain_targets: aarch64-apple-darwin
           - os: windows-2022
             target: x86_64-pc-windows-msvc
+            toolchain_targets: x86_64-pc-windows-msvc
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
+            toolchain_targets: aarch64-pc-windows-msvc
     defaults:
       run:
         shell: bash
@@ -161,7 +168,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.toolchain_targets }}
 
       - name: Build heel
         run: cargo build --locked --release --bin heel --target "${{ matrix.target }}"

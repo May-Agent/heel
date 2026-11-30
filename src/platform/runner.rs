@@ -1529,3 +1529,60 @@ fn issue_macos_extension_for_class(class: &std::ffi::CStr, path: &Path) -> Resul
     unsafe { libc::free(raw.cast()) };
     Ok(token)
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::RUNNER_EXECUTABLE;
+
+    #[cfg(heel_static_unix_runner)]
+    fn elf64_has_interp(elf: &[u8]) -> bool {
+        /// `PT_INTERP` program header type from `<elf.h>`.
+        const PT_INTERP: u32 = 3;
+
+        assert!(
+            elf.len() >= 64,
+            "runner binary is shorter than an ELF64 header"
+        );
+        assert_eq!(
+            &elf[..4],
+            b"\x7fELF",
+            "runner binary is not an ELF executable"
+        );
+        assert_eq!(elf[4], 2, "expected 64-bit ELF class");
+        assert_eq!(elf[5], 1, "expected little-endian ELF data encoding");
+        let e_phoff = usize::try_from(u64::from_le_bytes(
+            elf[32..40].try_into().expect("e_phoff slice"),
+        ))
+        .expect("e_phoff fits in usize");
+        let e_phentsize = usize::from(u16::from_le_bytes(
+            elf[54..56].try_into().expect("e_phentsize slice"),
+        ));
+        let e_phnum = usize::from(u16::from_le_bytes(
+            elf[56..58].try_into().expect("e_phnum slice"),
+        ));
+        assert!(e_phentsize >= 4, "invalid ELF program header size");
+        (0..e_phnum).any(|index| {
+            let offset = e_phoff + index * e_phentsize;
+            let p_type =
+                u32::from_le_bytes(elf[offset..offset + 4].try_into().expect("p_type slice"));
+            p_type == PT_INTERP
+        })
+    }
+
+    #[test]
+    fn embedded_linux_runner_has_no_dynamic_interpreter_when_built_static() {
+        assert!(
+            RUNNER_EXECUTABLE.starts_with(b"\x7fELF"),
+            "embedded Linux runner must be an ELF executable"
+        );
+        #[cfg(not(heel_static_unix_runner))]
+        if std::env::var_os("CI").is_some() {
+            panic!("CI Linux builds must embed the static musl heel-unix-runner");
+        }
+        #[cfg(heel_static_unix_runner)]
+        assert!(
+            !elf64_has_interp(RUNNER_EXECUTABLE),
+            "static musl heel-unix-runner must not contain a PT_INTERP dynamic linker segment"
+        );
+    }
+}

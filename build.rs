@@ -36,6 +36,7 @@ const RUNNER_OUTPUT_NAME: &str = "heel-unix-runner";
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-env-changed=DOCS_RS");
+    println!("cargo::rustc-check-cfg=cfg(heel_static_unix_runner)");
 
     let out_dir = PathBuf::from(required_env("OUT_DIR"));
     let manifest_dir = PathBuf::from(required_env("CARGO_MANIFEST_DIR"));
@@ -74,7 +75,46 @@ fn main() {
         .unwrap_or_else(|error| panic!("copying {} failed: {error}", built.display()));
 }
 
+/// Static musl target corresponding to a Linux build target, when one exists.
+fn linux_musl_target(target: &str) -> Option<&'static str> {
+    match target {
+        "x86_64-unknown-linux-gnu" | "x86_64-unknown-linux-musl" => {
+            Some("x86_64-unknown-linux-musl")
+        }
+        "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl" => {
+            Some("aarch64-unknown-linux-musl")
+        }
+        _ => None,
+    }
+}
+
+/// Whether `rustc` has the standard library installed for `target`.
+fn has_target_std(rustc: &str, target: &str) -> bool {
+    let Ok(output) = Command::new(rustc)
+        .args(["--print", "target-libdir", "--target", target])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let libdir = String::from_utf8_lossy(&output.stdout);
+    let Ok(entries) = std::fs::read_dir(Path::new(libdir.trim())) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        name.starts_with("libstd-") && name.ends_with(".rlib")
+    })
+}
+
 /// Compile the standalone zero-dependency Unix sandbox runner with `RUSTC`.
+///
+/// On Linux (`x86_64` and `aarch64`), prefer a statically linked musl binary so
+/// the embedded runner carries no host glibc symbol-version dependency (such as
+/// `GLIBC_2.39` from newer build hosts) when executed on older Linux systems.
 fn build_unix_runner(manifest_dir: &Path, out_dir: &Path, target: &str) {
     let source = manifest_dir.join("src/platform/runner_bin.rs");
     println!("cargo::rerun-if-changed={}", source.display());
@@ -83,7 +123,29 @@ fn build_unix_runner(manifest_dir: &Path, out_dir: &Path, target: &str) {
         std::fs::write(&output, []).expect("writes the placeholder unix runner");
         return;
     }
-    let mut rustc = Command::new(required_env("RUSTC"));
+
+    let rustc_bin = required_env("RUSTC");
+    let (runner_target, static_crt) = match linux_musl_target(target) {
+        Some(musl_target) if musl_target == target => (musl_target, true),
+        Some(musl_target) if has_target_std(&rustc_bin, musl_target) => (musl_target, true),
+        Some(musl_target) => {
+            println!(
+                "cargo::warning=target {musl_target} is not installed; building \
+                 {RUNNER_OUTPUT_NAME} for {target} instead (install with \
+                 `rustup target add {musl_target}` for a static glibc-independent runner)"
+            );
+            (target, false)
+        }
+        None => (target, target.ends_with("-musl")),
+    };
+
+    let linker_env = format!(
+        "CARGO_TARGET_{}_LINKER",
+        runner_target.to_ascii_uppercase().replace('-', "_")
+    );
+    println!("cargo::rerun-if-env-changed={linker_env}");
+
+    let mut rustc = Command::new(&rustc_bin);
     rustc
         .args([
             "--edition=2024",
@@ -94,11 +156,22 @@ fn build_unix_runner(manifest_dir: &Path, out_dir: &Path, target: &str) {
             "heel_unix_runner",
         ])
         .arg("--target")
-        .arg(target)
-        .arg(&source)
-        .arg("-o")
-        .arg(&output);
-    run(rustc).unwrap_or_else(|error| panic!("building the unix sandbox runner failed: {error}"));
+        .arg(runner_target);
+    if static_crt {
+        rustc.args(["-C", "target-feature=+crt-static"]);
+    }
+    if let Ok(linker) = std::env::var(&linker_env)
+        && !linker.is_empty()
+    {
+        rustc.arg("-C").arg(format!("linker={linker}"));
+    }
+    rustc.arg(&source).arg("-o").arg(&output);
+    run(rustc).unwrap_or_else(|error| {
+        panic!("building the unix sandbox runner for {runner_target} failed: {error}")
+    });
+    if static_crt {
+        println!("cargo::rustc-cfg=heel_static_unix_runner");
+    }
 }
 
 /// Build the shim from the source beside this package.
