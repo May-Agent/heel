@@ -536,10 +536,15 @@ mod enforced {
     }
 
     #[tokio::test]
-    async fn a_private_clone_can_be_exempted_from_the_hooks_rule() {
+    async fn a_private_clone_can_be_exempted_from_the_git_rules() {
         let home = home_with(&[
             "cache/git/checkout/.git/hooks/sample",
+            "cache/git/checkout/.git/config",
+            "cache/git/checkout/.git/modules/sub/hooks/sample",
+            "cache/git/checkout/.git/modules/sub/config",
             "work/.git/hooks/pre-commit",
+            "work/.git/config",
+            "work/.git/modules/sub/config",
         ]);
         let root = std::fs::canonicalize(home.path()).unwrap();
         let sandbox = start(
@@ -558,19 +563,37 @@ mod enforced {
         let exempt = sh(
             &sandbox,
             &format!(
-                "echo x >> '{0}/cache/git/checkout/.git/hooks/sample' && rm -r '{0}/cache/git/checkout/.git'",
+                "echo x >> '{0}/cache/git/checkout/.git/hooks/sample' \
+                 && echo x >> '{0}/cache/git/checkout/.git/config' \
+                 && echo x >> '{0}/cache/git/checkout/.git/modules/sub/hooks/sample' \
+                 && echo x >> '{0}/cache/git/checkout/.git/modules/sub/config' \
+                 && rm -r '{0}/cache/git/checkout/.git'",
                 root.display()
             ),
         )
         .await;
         assert!(exempt.status.success(), "{}", stderr(&exempt));
 
-        let guarded = sh(
-            &sandbox,
-            &format!("echo x >> '{}/work/.git/hooks/pre-commit'", root.display()),
-        )
-        .await;
-        assert!(!guarded.status.success());
+        for denied in [
+            "work/.git/hooks/pre-commit",
+            "work/.git/config",
+            "work/.git/modules/sub/config",
+        ] {
+            let guarded = sh(
+                &sandbox,
+                &format!("echo x >> '{}/{denied}'", root.display()),
+            )
+            .await;
+            assert!(
+                !guarded.status.success(),
+                "{denied} must remain denied outside the exempt directory"
+            );
+        }
+        let remove_guarded = sh(&sandbox, &format!("rm -r '{}/work/.git'", root.display())).await;
+        assert!(
+            !remove_guarded.status.success(),
+            "work/.git removal must remain denied outside the exempt directory"
+        );
     }
 
     #[tokio::test]

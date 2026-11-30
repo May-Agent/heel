@@ -394,7 +394,7 @@ impl WriteRules {
         Self {
             trees: expand(&resolved.trees, mounts),
             patterns: resolved.patterns.clone(),
-            exempt: resolved.exempt.clone(),
+            exempt: expand(&resolved.exempt, mounts),
             guarded_parents: resolved.guarded_parents.clone(),
             pattern_parents,
         }
@@ -524,7 +524,7 @@ mod tests {
     }
 
     #[test]
-    fn an_exemption_leaves_a_private_clones_hooks_alone() {
+    fn an_exemption_leaves_a_private_clones_git_rules_alone() {
         let home = tempfile::tempdir().unwrap();
         let clones = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(home.path()).unwrap();
@@ -536,8 +536,17 @@ mod tests {
         let plan = crate::platform::linux::landlock_rules::plan(&data);
         let guard = Guard::new(&data, &plan, HashSet::new(), Vec::new()).unwrap();
         assert!(!guard.write_denied(&clones.join("checkout/.git/hooks/sample")));
+        assert!(!guard.write_denied(&clones.join("checkout/.git/config")));
+        assert!(!guard.write_denied(&clones.join("checkout/.git/modules/sub/hooks/post-checkout")));
+        assert!(!guard.write_denied(&clones.join("checkout/.git/modules/sub/config")));
         assert!(!guard.removal_denied(&clones.join("checkout/.git")));
+        assert!(!guard.removal_denied(&clones.join("checkout/.git/modules")));
+        assert!(!guard.removal_denied(&clones.join("checkout/.git/modules/sub")));
         assert!(guard.write_denied(&root.join("work/.git/hooks/pre-commit")));
+        assert!(guard.write_denied(&root.join("work/.git/config")));
+        assert!(guard.write_denied(&root.join("work/.git/modules/sub/hooks/pre-commit")));
+        assert!(guard.write_denied(&root.join("work/.git/modules/sub/config")));
+        assert!(guard.removal_denied(&root.join("work/.git")));
     }
 
     #[test]

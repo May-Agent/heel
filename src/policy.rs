@@ -182,13 +182,15 @@ impl WriteDenylist {
         self
     }
 
-    /// Leave the `.git/hooks` rule off for repositories beneath `path`.
+    /// Leave the any-repository `.git` rules (`.git/hooks`, `.git/config`,
+    /// `.git/modules/**/{hooks,config}`, and removal of their `.git`
+    /// directories) off for repositories beneath `path`.
     ///
     /// This is for a tool's private clones, such as cargo's git cache, whose
-    /// hooks no user ever runs and which the tool creates and removes itself.
-    /// It narrows only the any-repository `.git/hooks` entry of the table, never
-    /// a location named by home or by absolute path, and it is not itself a
-    /// grant.
+    /// hooks and config no user ever runs and which the tool creates and
+    /// removes itself. It narrows only the any-repository `.git` entries of
+    /// the table, never a location named by home or by absolute path, and it
+    /// is not itself a grant.
     pub fn except(mut self, path: impl Into<PathBuf>) -> Self {
         self.exempt.push(path.into());
         self
@@ -199,7 +201,7 @@ impl WriteDenylist {
         &self.extra
     }
 
-    /// The directories the `.git/hooks` rule leaves alone.
+    /// The directories the any-repository `.git` rules leave alone.
     pub fn exempt(&self) -> &[PathBuf] {
         &self.exempt
     }

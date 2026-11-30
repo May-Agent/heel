@@ -461,6 +461,7 @@ async fn repository_files_are_protected_wherever_the_repository_is() {
         "work/repo/.git/modules/x/hooks/post-commit",
         "work/repo/.git/modules/x/config",
         "cache/git/checkout/.git/hooks/sample",
+        "cache/git/checkout/.git/config",
         "work/repo/.git/index",
     ]);
     let exempt = root.join("cache/git");
@@ -497,16 +498,16 @@ async fn repository_files_are_protected_wherever_the_repository_is() {
         ask(&sandbox, &probe, &["write", &at("work/repo/.git/index")]).await,
         "ok"
     );
-    assert_eq!(
-        ask(
-            &sandbox,
-            &probe,
-            &["write", &at("cache/git/checkout/.git/hooks/sample")]
-        )
-        .await,
-        "ok",
-        "an exempt directory"
-    );
+    for allowed in [
+        "cache/git/checkout/.git/hooks/sample",
+        "cache/git/checkout/.git/config",
+    ] {
+        assert_eq!(
+            ask(&sandbox, &probe, &["write", &at(allowed)]).await,
+            "ok",
+            "an exempt directory ({allowed})"
+        );
+    }
 }
 
 #[tokio::test]
