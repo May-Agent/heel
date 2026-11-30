@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.6](https://github.com/May-Agent/heel/compare/heel-v0.10.5...heel-v0.10.6) - 2026-11-30
+
+### Fixed
+
+- *(cli)* expose --process-isolation flag for non-userns containers
+- *(linux)* re-anchor broker O_PATH handles to host mountns
+- *(linux)* build static musl heel-unix-runner and cover .git/config in WriteDenylist::except
+- *(linux)* handle musl libc integer widths for ioctl and msg_controllen
+
 ## [0.10.5](https://github.com/May-Agent/heel/compare/heel-v0.10.4...heel-v0.10.5) - 2026-11-29
 
 ### Fixed
