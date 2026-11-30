@@ -511,6 +511,59 @@ async fn repository_files_are_protected_wherever_the_repository_is() {
 }
 
 #[tokio::test]
+async fn rename_and_link_between_absolute_and_relative_paths_in_working_dir_succeed() {
+    let probe = probe();
+    let (_guard, root) = home(&[".ssh/id_ed25519"]);
+    let sandbox = start(protected(DenyAll, &root, &probe)).await;
+    let workdir = sandbox.working_dir().to_path_buf();
+
+    let abs_temp = workdir.join(".tmp_abs_src");
+    let rel_target = workdir.join("target.txt");
+    std::fs::write(&abs_temp, "updated\n").unwrap();
+    std::fs::write(&rel_target, "original\n").unwrap();
+
+    // Mirrors `tempfile::NamedTempFile::persist` on a relative filename:
+    // absolute source path renamed over a relative destination in the same dir.
+    assert_eq!(
+        ask(
+            &sandbox,
+            &probe,
+            &["rename", abs_temp.to_str().unwrap(), "target.txt"],
+        )
+        .await,
+        "ok",
+        "rename(absolute, relative) must not fail with EXDEV across mount namespaces"
+    );
+    assert_eq!(std::fs::read_to_string(&rel_target).unwrap(), "updated\n");
+
+    let abs_dest = workdir.join("renamed_abs.txt");
+    assert_eq!(
+        ask(
+            &sandbox,
+            &probe,
+            &["rename", "target.txt", abs_dest.to_str().unwrap()],
+        )
+        .await,
+        "ok",
+        "rename(relative, absolute) must not fail with EXDEV across mount namespaces"
+    );
+    assert_eq!(std::fs::read_to_string(&abs_dest).unwrap(), "updated\n");
+
+    let rel_link = workdir.join("linked_rel.txt");
+    assert_eq!(
+        ask(
+            &sandbox,
+            &probe,
+            &["link", abs_dest.to_str().unwrap(), "linked_rel.txt"],
+        )
+        .await,
+        "ok",
+        "link(absolute, relative) must not fail with EXDEV across mount namespaces"
+    );
+    assert_eq!(std::fs::read_to_string(&rel_link).unwrap(), "updated\n");
+}
+
+#[tokio::test]
 async fn credential_agents_and_foreign_endpoints_cannot_be_connected_to() {
     let probe = probe();
     let (_guard, root) = home(&[".ssh/id_ed25519"]);
