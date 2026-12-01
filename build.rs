@@ -37,6 +37,7 @@ fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-env-changed=DOCS_RS");
     println!("cargo::rustc-check-cfg=cfg(heel_static_unix_runner)");
+    println!("cargo::rustc-check-cfg=cfg(heel_static_shim)");
 
     let out_dir = PathBuf::from(required_env("OUT_DIR"));
     let manifest_dir = PathBuf::from(required_env("CARGO_MANIFEST_DIR"));
@@ -65,7 +66,7 @@ fn main() {
         OUTPUT_NAME.to_owned()
     };
 
-    let built = if manifest_dir.join("shim/Cargo.toml").is_file() {
+    let (built, static_shim) = if manifest_dir.join("shim/Cargo.toml").is_file() {
         build_checkout(&manifest_dir, &out_dir, &target, &executable)
             .unwrap_or_else(|error| panic!("building the shim from this checkout failed: {error}"))
     } else {
@@ -73,6 +74,9 @@ fn main() {
     };
     std::fs::copy(&built, &output)
         .unwrap_or_else(|error| panic!("copying {} failed: {error}", built.display()));
+    if static_shim {
+        println!("cargo::rustc-cfg=heel_static_shim");
+    }
 }
 
 /// Static musl target corresponding to a Linux build target, when one exists.
@@ -110,11 +114,28 @@ fn has_target_std(rustc: &str, target: &str) -> bool {
     })
 }
 
-/// Compile the standalone zero-dependency Unix sandbox runner with `RUSTC`.
+/// Choose the build target and static-CRT mode for an embedded helper binary.
 ///
 /// On Linux (`x86_64` and `aarch64`), prefer a statically linked musl binary so
-/// the embedded runner carries no host glibc symbol-version dependency (such as
+/// embedded helpers carry no host glibc symbol-version dependency (such as
 /// `GLIBC_2.39` from newer build hosts) when executed on older Linux systems.
+fn static_linux_target<'a>(rustc: &str, target: &'a str, artifact: &str) -> (&'a str, bool) {
+    match linux_musl_target(target) {
+        Some(musl_target) if musl_target == target => (musl_target, true),
+        Some(musl_target) if has_target_std(rustc, musl_target) => (musl_target, true),
+        Some(musl_target) => {
+            println!(
+                "cargo::warning=target {musl_target} is not installed; building \
+                 {artifact} for {target} instead (install with \
+                 `rustup target add {musl_target}` for a static glibc-independent binary)"
+            );
+            (target, false)
+        }
+        None => (target, target.ends_with("-musl")),
+    }
+}
+
+/// Compile the standalone zero-dependency Unix sandbox runner with `RUSTC`.
 fn build_unix_runner(manifest_dir: &Path, out_dir: &Path, target: &str) {
     let source = manifest_dir.join("src/platform/runner_bin.rs");
     println!("cargo::rerun-if-changed={}", source.display());
@@ -125,19 +146,7 @@ fn build_unix_runner(manifest_dir: &Path, out_dir: &Path, target: &str) {
     }
 
     let rustc_bin = required_env("RUSTC");
-    let (runner_target, static_crt) = match linux_musl_target(target) {
-        Some(musl_target) if musl_target == target => (musl_target, true),
-        Some(musl_target) if has_target_std(&rustc_bin, musl_target) => (musl_target, true),
-        Some(musl_target) => {
-            println!(
-                "cargo::warning=target {musl_target} is not installed; building \
-                 {RUNNER_OUTPUT_NAME} for {target} instead (install with \
-                 `rustup target add {musl_target}` for a static glibc-independent runner)"
-            );
-            (target, false)
-        }
-        None => (target, target.ends_with("-musl")),
-    };
+    let (runner_target, static_crt) = static_linux_target(&rustc_bin, target, RUNNER_OUTPUT_NAME);
 
     let linker_env = format!(
         "CARGO_TARGET_{}_LINKER",
@@ -180,7 +189,7 @@ fn build_checkout(
     out_dir: &Path,
     target: &str,
     executable: &str,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, bool), String> {
     let shim_dir = manifest_dir.join("shim");
     println!(
         "cargo::rerun-if-changed={}",
@@ -192,6 +201,9 @@ fn build_checkout(
         manifest_dir.join("Cargo.lock").display()
     );
 
+    let rustc_bin = required_env("RUSTC");
+    let (shim_target, static_crt) = static_linux_target(&rustc_bin, target, OUTPUT_NAME);
+
     let target_dir = out_dir.join("shim-build");
     let release = required_env("PROFILE") == "release";
     let mut cargo = cargo();
@@ -199,27 +211,31 @@ fn build_checkout(
         .arg("build")
         .arg("--manifest-path")
         .arg(shim_dir.join("Cargo.toml"))
-        .args(["--bin", OUTPUT_NAME, "--locked", "--target", target])
+        .args(["--bin", OUTPUT_NAME, "--locked", "--target", shim_target])
         .arg("--target-dir")
         .arg(&target_dir)
         // Override any global `build.build-dir` so this nested Cargo does not
         // deadlock on the outer workspace's build-dir lock.
         .env("CARGO_BUILD_BUILD_DIR", &target_dir);
+    apply_static_crt_flag(&mut cargo, shim_target, static_crt);
     if release {
         cargo.arg("--release");
     }
     run(cargo)?;
-    Ok(target_dir
-        .join(target)
-        .join(if release { "release" } else { "debug" })
-        .join(executable))
+    Ok((
+        target_dir
+            .join(shim_target)
+            .join(if release { "release" } else { "debug" })
+            .join(executable),
+        static_crt,
+    ))
 }
 
 /// Download the prebuilt executable, or build the published crate when there
 /// is none for `target` or the download fails.
-fn fetch_or_install(out_dir: &Path, target: &str, executable: &str) -> PathBuf {
+fn fetch_or_install(out_dir: &Path, target: &str, executable: &str) -> (PathBuf, bool) {
     let fetch_error = match fetch(out_dir, target, executable) {
-        Ok(path) => return path,
+        Ok(res) => return res,
         Err(error) => error,
     };
     println!(
@@ -228,7 +244,7 @@ fn fetch_or_install(out_dir: &Path, target: &str, executable: &str) -> PathBuf {
         version = heel_shim::VERSION,
     );
     match install(out_dir, target, executable) {
-        Ok(path) => path,
+        Ok(res) => res,
         Err(install_error) => panic!(
             "no heel-shim {version} executable for {target}\n\
              fetching the prebuilt executable failed: {fetch_error}\n\
@@ -258,7 +274,7 @@ fn prebuilt_target(target: &str) -> Option<&'static str> {
 }
 
 /// Download the prebuilt executable of this shim version.
-fn fetch(out_dir: &Path, target: &str, executable: &str) -> Result<PathBuf, String> {
+fn fetch(out_dir: &Path, target: &str, executable: &str) -> Result<(PathBuf, bool), String> {
     let asset_target = prebuilt_target(target)
         .ok_or_else(|| format!("the release publishes no executable for {target}"))?;
     let suffix = executable.strip_prefix(OUTPUT_NAME).unwrap_or_default();
@@ -292,11 +308,14 @@ fn fetch(out_dir: &Path, target: &str, executable: &str) -> Result<PathBuf, Stri
     if size == 0 {
         return Err(format!("{url} is empty"));
     }
-    Ok(downloaded)
+    Ok((downloaded, asset_target.ends_with("-musl")))
 }
 
 /// Build the published crate of this shim version.
-fn install(out_dir: &Path, target: &str, executable: &str) -> Result<PathBuf, String> {
+fn install(out_dir: &Path, target: &str, executable: &str) -> Result<(PathBuf, bool), String> {
+    let rustc_bin = required_env("RUSTC");
+    let (shim_target, static_crt) = static_linux_target(&rustc_bin, target, OUTPUT_NAME);
+
     let root = out_dir.join("shim-install");
     let install_build_dir = out_dir.join("shim-install-build");
     let mut cargo = cargo();
@@ -305,7 +324,7 @@ fn install(out_dir: &Path, target: &str, executable: &str) -> Result<PathBuf, St
         .arg(OUTPUT_NAME)
         .arg("--version")
         .arg(format!("={}", heel_shim::VERSION))
-        .args(["--locked", "--bin", OUTPUT_NAME, "--target", target])
+        .args(["--locked", "--bin", OUTPUT_NAME, "--target", shim_target])
         .arg("--root")
         .arg(&root)
         .arg("--target-dir")
@@ -313,17 +332,39 @@ fn install(out_dir: &Path, target: &str, executable: &str) -> Result<PathBuf, St
         // Override any global `build.build-dir` so this nested Cargo does not
         // deadlock on the outer workspace's build-dir lock.
         .env("CARGO_BUILD_BUILD_DIR", &install_build_dir);
+    apply_static_crt_flag(&mut cargo, shim_target, static_crt);
     run(cargo)?;
-    Ok(root.join("bin").join(executable))
+    Ok((root.join("bin").join(executable), static_crt))
+}
+
+/// Pass `-C target-feature=+crt-static` scoped strictly to `target` so host
+/// proc-macros and build scripts compile with their default CRT.
+fn apply_static_crt_flag(cargo: &mut Command, target: &str, static_crt: bool) {
+    if !static_crt {
+        return;
+    }
+    let key = format!(
+        "CARGO_TARGET_{}_RUSTFLAGS",
+        target.to_ascii_uppercase().replace('-', "_")
+    );
+    let value = match std::env::var(&key) {
+        Ok(existing) if !existing.trim().is_empty() => {
+            format!("{existing} -C target-feature=+crt-static")
+        }
+        _ => "-C target-feature=+crt-static".to_owned(),
+    };
+    cargo.env(key, value);
 }
 
 /// The cargo that runs this build, for a build of its own.
 fn cargo() -> Command {
     let mut cargo = Command::new(required_env("CARGO"));
-    // A lint wrapper the outer build runs over this package's crates must not
-    // run over the executable that is embedded into them, and the outer build's
-    // `OUT_DIR` must not leak into nested Cargo / wrapper invocations.
+    // A lint wrapper or target-specific flags the outer build runs over this
+    // package's crates must not leak into the embedded shim build, and the
+    // outer build's `OUT_DIR` must not leak into nested Cargo invocations.
     cargo.env_remove("RUSTC_WORKSPACE_WRAPPER");
+    cargo.env_remove("RUSTFLAGS");
+    cargo.env_remove("CARGO_ENCODED_RUSTFLAGS");
     cargo.env_remove("OUT_DIR");
     cargo
 }

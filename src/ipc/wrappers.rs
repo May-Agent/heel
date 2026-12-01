@@ -367,4 +367,22 @@ mod tests {
         let layout = IpcLayout::new(Path::new("/work"));
         assert_eq!(layout.bin_dir(), Path::new("/work/.heel/bin"));
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn embedded_linux_shim_has_no_dynamic_interpreter_when_built_static() {
+        assert!(
+            SHIM_EXECUTABLE.starts_with(b"\x7fELF"),
+            "embedded Linux shim must be an ELF executable"
+        );
+        #[cfg(not(heel_static_shim))]
+        if std::env::var_os("CI").is_some() {
+            panic!("CI Linux builds must embed the static musl heel-shim");
+        }
+        #[cfg(heel_static_shim)]
+        assert!(
+            !crate::platform::runner::elf64_has_interp(SHIM_EXECUTABLE),
+            "static musl heel-shim must not contain a PT_INTERP dynamic linker segment"
+        );
+    }
 }
