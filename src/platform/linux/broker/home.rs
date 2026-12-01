@@ -42,6 +42,7 @@ pub(crate) struct Home {
     pub(super) sink: Arc<DenialSink>,
     rename_lock: RwLock<()>,
     proxy_port: Option<u16>,
+    allow_loopback_outbound: bool,
     pub(super) sync_wake_up: bool,
     diagnostics: Outbox,
 }
@@ -117,6 +118,11 @@ impl Shared {
     /// Whether a connection to `ip:port` is the one the sandbox may make.
     pub(crate) fn proxy_reachable(&self, ip: Ipv4Addr, port: u16) -> bool {
         ip == crate::network::PROXY_ADDRESS && self.home.proxy_port == Some(port)
+    }
+
+    /// Whether direct outbound connections to loopback addresses are permitted.
+    pub(crate) fn loopback_outbound_allowed(&self) -> bool {
+        self.home.allow_loopback_outbound
     }
 
     /// Hand a diagnostic to the thread that emits them. Never waits.
@@ -323,6 +329,7 @@ pub(super) struct Setup {
     pub(super) pool: Option<PoolPlan>,
     pub(super) sink: Arc<DenialSink>,
     pub(super) proxy_port: Option<u16>,
+    pub(super) allow_loopback_outbound: bool,
     pub(super) sync_wake_up: bool,
     pub(super) diagnostics: Outbox,
     pub(super) commands: Receiver<HomeCommand>,
@@ -348,6 +355,7 @@ fn build(socket: &OwnedFd, setup: &mut Setup) -> io::Result<Arc<Home>> {
         sink: Arc::clone(&setup.sink),
         rename_lock: RwLock::new(()),
         proxy_port: setup.proxy_port,
+        allow_loopback_outbound: setup.allow_loopback_outbound,
         sync_wake_up: setup.sync_wake_up,
         diagnostics: setup.diagnostics.clone(),
     }))

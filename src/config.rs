@@ -352,6 +352,7 @@ pub struct SandboxConfigData {
     grants: Vec<Grant>,
     identity: Option<Identity>,
     network_deny_all: bool,
+    allow_loopback_outbound: bool,
     host_access: bool,
     python: Option<PythonConfig>,
     working_dir: PathBuf,
@@ -421,6 +422,12 @@ impl SandboxConfigData {
     /// outbound traffic in the kernel instead of in the proxy.
     pub fn network_deny_all(&self) -> bool {
         self.network_deny_all
+    }
+
+    /// Whether direct outbound connections to loopback addresses (`127.0.0.0/8`
+    /// and `::1`) are permitted alongside the configured network policy.
+    pub fn allow_loopback_outbound(&self) -> bool {
+        self.allow_loopback_outbound
     }
 
     /// Whether the sandbox applies no confinement and the process runs with
@@ -761,6 +768,7 @@ impl Default for SandboxConfigBuilder<DenyAll> {
                 grants: Vec::new(),
                 identity: None,
                 network_deny_all: DenyAll::DENIES_ALL,
+                allow_loopback_outbound: false,
                 host_access: DenyAll::HOST_ACCESS,
                 python: None,
                 // Resolved on build(); replaced by the canonical path when the
@@ -978,6 +986,19 @@ impl<N: NetworkPolicy, I> SandboxConfigBuilder<N, I> {
     /// and cannot be combined with `parent(...)`.
     pub fn process_isolation(mut self, isolation: ProcessIsolation) -> Self {
         self.data.process_isolation = isolation;
+        self
+    }
+
+    /// Allow direct outbound connections to loopback addresses (`127.0.0.0/8`
+    /// and `::1`), bypassing the HTTP proxy for host-local listeners such as
+    /// in-process mock servers in test suites (`false` by default).
+    ///
+    /// External network traffic remains governed by the configured
+    /// [`NetworkPolicy`]. On Windows, combining `allow_loopback_outbound(true)`
+    /// with [`DenyAll`] is refused because AppContainer cannot permit loopback
+    /// without also granting `internetClient`.
+    pub fn allow_loopback_outbound(mut self, enabled: bool) -> Self {
+        self.data.allow_loopback_outbound = enabled;
         self
     }
 

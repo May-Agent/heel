@@ -418,7 +418,12 @@
 ; language servers and similar terminal-first workflows. macOS requires
 ; network-inbound here; that operation also grants the bind.
 (allow network-inbound (local tcp "localhost:*"))
-{% if let Some(port) = proxy_port %}
+{% if allow_loopback_outbound %}
+; Caller opted into direct loopback outbound connections (e.g. test runners
+; connecting to local mock servers), keeping external traffic on the proxy or
+; denied.
+(allow network-outbound (remote ip "localhost:*"))
+{% else if let Some(port) = proxy_port %}
 ; Outbound traffic is restricted to the sandbox proxy, which applies the
 ; configured network policy to every request.
 (allow network-outbound (remote ip "localhost:{{ port }}"))
