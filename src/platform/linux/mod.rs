@@ -158,9 +158,9 @@ impl LinuxBackend {
             ruleset.grant_private_proc(proc_fd, proc_writable)?;
         }
 
+        let allow_tcp = proxy_port.is_some() || config.allow_loopback_outbound();
         let seccomp_filters =
-            seccomp_filter::build_filter(proxy_port.is_some(), runner.fixed_ids())?
-                .encode_programs();
+            seccomp_filter::build_filter(allow_tcp, runner.fixed_ids())?.encode_programs();
 
         tracing::info!(
             %kernel,
