@@ -254,7 +254,7 @@ impl Broker {
         sink: Arc<DenialSink>,
     ) -> Result<Option<(Self, PreparedRuleset)>> {
         let denylists = config.read_denylist().is_some() || config.write_denylist().is_some();
-        if !denylists && proxy_port.is_none() {
+        if !denylists && proxy_port.is_none() && !config.allow_loopback_outbound() {
             return Ok(None);
         }
         notify::check_sizes()?;
@@ -331,6 +331,7 @@ impl Broker {
                 pool,
                 sink,
                 proxy_port,
+                allow_loopback_outbound: config.allow_loopback_outbound(),
                 sync_wake_up: config.broker_sync_wake_up(),
                 diagnostics,
                 commands: home_rx,

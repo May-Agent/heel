@@ -344,6 +344,7 @@ struct SandboxProfile {
     allow_hardware: bool,
     // Network
     proxy_port: Option<u16>,
+    allow_loopback_outbound: bool,
     // Terminal access
     allow_tty_write: bool,
     // Host protection
@@ -501,6 +502,7 @@ pub(crate) fn generate_profile_with_runner(
         allow_npu: security.allow_npu(),
         allow_hardware: security.allow_hardware(),
         proxy_port,
+        allow_loopback_outbound: config.allow_loopback_outbound(),
         allow_tty_write: config.allow_tty_write(),
         audit: format!(
             "(with message \"{}\")",
@@ -1514,6 +1516,34 @@ mod tests {
         assert!(
             output.status.success(),
             "loopback bind failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn allow_loopback_outbound_emits_wildcard_localhost_rule() {
+        let (data, _dir) = prepared_config(
+            SandboxConfig::builder()
+                .allow_loopback_outbound(true)
+                .build(),
+        );
+        let profile = generate_profile(&data, None).unwrap();
+        assert!(profile.contains("(allow network-outbound (remote ip \"localhost:*\"))"));
+
+        let output = Command::new("sandbox-exec")
+            .args([
+                "-p",
+                &profile,
+                "/usr/bin/ruby",
+                "-rsocket",
+                "-e",
+                "s = TCPServer.new('127.0.0.1', 0); c = TCPSocket.new('127.0.0.1', s.addr[1]); a = s.accept; c.write('ok'); raise 'mismatch' unless a.read(2) == 'ok'; a.close; c.close; s.close",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "loopback connect failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }

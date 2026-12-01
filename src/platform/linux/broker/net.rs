@@ -106,7 +106,9 @@ pub(crate) fn connect(ctx: &Context, call: &Call<'_>) -> Out {
     let shared = ctx.shared();
     match parsed.address {
         Address::Inet { ip, port } => {
-            if !shared.proxy_reachable(ip, port) {
+            let allowed = shared.proxy_reachable(ip, port)
+                || (shared.loopback_outbound_allowed() && ip.is_loopback());
+            if !allowed {
                 return Err(refuse_network(
                     ctx,
                     call,
@@ -116,7 +118,9 @@ pub(crate) fn connect(ctx: &Context, call: &Call<'_>) -> Out {
             }
         }
         Address::Inet6 { ip, port } => {
-            let allowed = mapped(ip).is_some_and(|ip| shared.proxy_reachable(ip, port));
+            let allowed = mapped(ip).is_some_and(|ip| shared.proxy_reachable(ip, port))
+                || (shared.loopback_outbound_allowed()
+                    && (ip.is_loopback() || mapped(ip).is_some_and(|ip| ip.is_loopback())));
             if !allowed {
                 return Err(refuse_network(
                     ctx,

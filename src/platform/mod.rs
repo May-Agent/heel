@@ -175,6 +175,8 @@ pub(crate) fn require_windows_support(config: &SandboxConfigData) -> Result<()> 
         Some("the credential read denylist")
     } else if config.write_denylist().is_some() {
         Some("the persistence write denylist")
+    } else if config.allow_loopback_outbound() && config.network_deny_all() {
+        Some("allow_loopback_outbound with DenyAll")
     } else {
         None
     };
@@ -230,6 +232,27 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn windows_refuses_allow_loopback_outbound_with_deny_all_and_accepts_with_allow_all() {
+        let denied = crate::SandboxConfig::builder()
+            .allow_loopback_outbound(true)
+            .build();
+        let error = require_windows_support(denied.data()).expect_err("must be refused");
+        assert!(matches!(
+            error,
+            crate::error::Error::UnsupportedSetting {
+                setting: "allow_loopback_outbound with DenyAll",
+                platform: "windows"
+            }
+        ));
+
+        let allowed = crate::SandboxConfig::builder()
+            .network(crate::AllowAll)
+            .allow_loopback_outbound(true)
+            .build();
+        require_windows_support(allowed.data()).expect("supported with AllowAll");
     }
 
     #[test]
