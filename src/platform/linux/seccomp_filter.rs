@@ -273,6 +273,14 @@ fn rule(conditions: &[(u8, u64)]) -> Result<SeccompRule> {
         .map_err(|e| Error::InvalidProfile(format!("seccomp rule error: {e:?}")))
 }
 
+/// Linux `include/uapi/asm-generic/unistd.h`: `__NR_kexec_file_load` is 294 on
+/// aarch64. `libc` exports `SYS_kexec_file_load` on `aarch64-unknown-linux-gnu`
+/// and `x86_64-unknown-linux-musl`, but omits it on `aarch64-unknown-linux-musl`.
+#[cfg(all(target_arch = "aarch64", target_env = "musl"))]
+const SYS_KEXEC_FILE_LOAD: i64 = 294;
+#[cfg(not(all(target_arch = "aarch64", target_env = "musl")))]
+const SYS_KEXEC_FILE_LOAD: i64 = libc::SYS_kexec_file_load;
+
 /// Syscalls a sandboxed process has no legitimate use for.
 fn add_dangerous_syscall_blocks(rules: &mut BTreeMap<i64, Vec<SeccompRule>>) {
     // An empty rule list matches on the syscall number alone.
@@ -297,7 +305,7 @@ fn add_dangerous_syscall_blocks(rules: &mut BTreeMap<i64, Vec<SeccompRule>>) {
         // Power management.
         libc::SYS_reboot,
         libc::SYS_kexec_load,
-        libc::SYS_kexec_file_load,
+        SYS_KEXEC_FILE_LOAD,
         // Privilege changes.
         libc::SYS_setuid,
         libc::SYS_setgid,
