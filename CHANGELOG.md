@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.7](https://github.com/May-Agent/heel/compare/heel-v0.10.6...heel-v0.10.7) - 2026-12-01
+
+### Fixed
+
+- *(linux)* define SYS_kexec_file_load on aarch64-unknown-linux-musl
+
 ## [0.10.6](https://github.com/May-Agent/heel/compare/heel-v0.10.5...heel-v0.10.6) - 2026-11-30
 
 ### Fixed
