@@ -590,6 +590,12 @@ impl<'a> Command<'a> {
 #[cfg(not(windows))]
 const TEMP_DIR_VARS: &[&str] = &["TMPDIR"];
 
+/// Loopback bypass list injected into `NO_PROXY` and `no_proxy` whenever both
+/// the sandbox HTTP proxy and `allow_loopback_outbound` are active, so
+/// proxy-aware HTTP clients connect directly to local listeners instead of
+/// hitting the proxy's host-local rejection.
+const LOOPBACK_NO_PROXY: &str = "localhost,127.0.0.1,::1";
+
 /// Build the environment a sandboxed process starts with.
 ///
 /// The sandbox injects what a process needs to reach the facilities it is
@@ -606,6 +612,11 @@ pub(crate) fn sandbox_environment(
     if let Some(url) = proxy_url {
         for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
             envs.insert(key.to_string(), url.to_string());
+        }
+        if config.allow_loopback_outbound() {
+            for key in ["NO_PROXY", "no_proxy"] {
+                envs.insert(key.to_string(), LOOPBACK_NO_PROXY.to_string());
+            }
         }
     }
 
@@ -674,5 +685,51 @@ fn sandbox_path(config: &SandboxConfigData, user_envs: &[(String, String)]) -> S
             tracing::warn!(%error, "failed to extend PATH with the IPC shim directory");
             base
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::SandboxConfig;
+
+    fn env_map(envs: &[(String, String)]) -> BTreeMap<&str, &str> {
+        envs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
+    }
+
+    #[test]
+    fn loopback_no_proxy_is_injected_only_when_proxy_and_loopback_outbound_are_both_enabled() {
+        let proxy = "http://127.0.0.1:4242";
+
+        // Default (`allow_loopback_outbound = false`) with proxy: no NO_PROXY.
+        let default_cfg = SandboxConfig::builder().build();
+        let default_env = sandbox_environment(default_cfg.data(), Some(proxy), &[]);
+        let default_map = env_map(&default_env);
+        assert_eq!(default_map.get("HTTP_PROXY"), Some(&proxy));
+        assert_eq!(default_map.get("NO_PROXY"), None);
+        assert_eq!(default_map.get("no_proxy"), None);
+
+        // `allow_loopback_outbound(true)` with proxy: injects NO_PROXY and no_proxy.
+        let loopback_cfg = SandboxConfig::builder()
+            .allow_loopback_outbound(true)
+            .build();
+        let loopback_env = sandbox_environment(loopback_cfg.data(), Some(proxy), &[]);
+        let loopback_map = env_map(&loopback_env);
+        assert_eq!(loopback_map.get("HTTP_PROXY"), Some(&proxy));
+        assert_eq!(loopback_map.get("NO_PROXY"), Some(&LOOPBACK_NO_PROXY));
+        assert_eq!(loopback_map.get("no_proxy"), Some(&LOOPBACK_NO_PROXY));
+
+        // `allow_loopback_outbound(true)` without proxy: neither proxy nor NO_PROXY.
+        let offline_env = sandbox_environment(loopback_cfg.data(), None, &[]);
+        let offline_map = env_map(&offline_env);
+        assert_eq!(offline_map.get("HTTP_PROXY"), None);
+        assert_eq!(offline_map.get("NO_PROXY"), None);
+        assert_eq!(offline_map.get("no_proxy"), None);
+
+        // Explicit caller override still wins.
+        let custom = vec![("NO_PROXY".to_string(), "example.internal".to_string())];
+        let custom_env = sandbox_environment(loopback_cfg.data(), Some(proxy), &custom);
+        let custom_map = env_map(&custom_env);
+        assert_eq!(custom_map.get("NO_PROXY"), Some(&"example.internal"));
     }
 }

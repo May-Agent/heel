@@ -993,6 +993,11 @@ impl<N: NetworkPolicy, I> SandboxConfigBuilder<N, I> {
     /// and `::1`), bypassing the HTTP proxy for host-local listeners such as
     /// in-process mock servers in test suites (`false` by default).
     ///
+    /// When a sandbox HTTP proxy is active and this option is enabled,
+    /// `NO_PROXY` and `no_proxy` are also populated with
+    /// `localhost,127.0.0.1,::1` so proxy-aware HTTP clients connect directly
+    /// to local listeners instead of hitting the proxy's host-local rejection.
+    ///
     /// External network traffic remains governed by the configured
     /// [`NetworkPolicy`]. On Windows, combining `allow_loopback_outbound(true)`
     /// with [`DenyAll`] is refused because AppContainer cannot permit loopback
