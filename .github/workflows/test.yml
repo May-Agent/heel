@@ -5,6 +5,9 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # heel's own test suite creates OS sandboxes (Seatbelt, Landlock/seccomp,
+  # AppContainer) and cannot run nested inside stow's test sandbox runner.
+  STOW_TEST_SANDBOX: off
 
 jobs:
   test:
