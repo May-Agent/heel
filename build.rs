@@ -238,8 +238,12 @@ fn fetch_or_install(out_dir: &Path, target: &str, executable: &str) -> (PathBuf,
         Ok(res) => return res,
         Err(error) => error,
     };
+    // Keep the warning free of raw `curl` stderr (which contains `error: 404`
+    // when a sibling `heel-shim` release has not uploaded its assets yet and
+    // trips release-plz's `cargo publish` stderr scan); the full `fetch_error`
+    // is still reported below if `cargo install` also fails.
     println!(
-        "cargo::warning=no prebuilt heel-shim {version} for {target} ({fetch_error}); \
+        "cargo::warning=no prebuilt heel-shim {version} for {target}; \
          building it with cargo install",
         version = heel_shim::VERSION,
     );
