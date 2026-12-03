@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.9](https://github.com/May-Agent/heel/compare/heel-v0.10.8...heel-v0.10.9) - 2026-12-03
+
+### Fixed
+
+- *(build)* omit raw curl stderr from heel-shim fallback warning
+
 ## [0.10.8](https://github.com/May-Agent/heel/compare/heel-v0.10.7...heel-v0.10.8) - 2026-12-03
 
 ### Added
