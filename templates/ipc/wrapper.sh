@@ -7,4 +7,4 @@
 # piped data is neither truncated at NUL nor limited by the argument-length
 # ceiling.
 SELF_DIR="$(CDPATH= cd -- "${0%/*}" && pwd)"
-exec "$SELF_DIR/heel-shim" {{ command }}{% if raw_args %} --raw-args{% else %}{% for arg in positional_args %} --positional {{ arg }}{% endfor %}{% endif %}{% if let Some(stdin_arg) = stdin_arg %} --stdin-arg {{ stdin_arg }}{% endif %} -- "$@"
+exec "$SELF_DIR/heel-shim" {{ command }}{% if raw_args %} --raw-args{% else %}{% for arg in positional_args %} --positional {{ arg }}{% endfor %}{% endif %}{% if let Some(stdin_arg) = stdin_arg %} --stdin-arg {{ stdin_arg }}{% if stdin_explicit %} --stdin-explicit{% endif %}{% endif %} -- "$@"

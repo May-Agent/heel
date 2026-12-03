@@ -52,6 +52,10 @@ fn check_command(name: &str, meta: &CommandMeta) -> Result<(), String> {
     }
     if let Some(arg) = &meta.stdin_arg {
         check_identifier("stdin argument name", arg)?;
+    } else if meta.stdin_explicit {
+        return Err(format!(
+            "IPC command '{name}' cannot set stdin_explicit without stdin_arg"
+        ));
     }
     if meta.raw_args && !meta.positional_args.is_empty() {
         return Err(format!(
@@ -123,9 +127,17 @@ impl IpcRouter {
     /// produce a broken wrapper script inside the sandbox.
     pub fn register<C: IpcCommand>(mut self, command: C) -> Self {
         let name = command.name();
+        let (stdin_arg, stdin_explicit) = match command.stdin_arg() {
+            Some(spec) => {
+                let (arg, explicit) = spec.into_parts();
+                (Some(arg), explicit)
+            }
+            None => (None, false),
+        };
         let meta = CommandMeta {
             positional_args: command.positional_args(),
-            stdin_arg: command.stdin_arg(),
+            stdin_arg,
+            stdin_explicit,
             raw_args: command.raw_args(),
         };
         if let Err(message) = check_command(&name, &meta) {
@@ -455,6 +467,10 @@ mod tests {
             (
                 r#"{"both":{"positional_args":["query"],"stdin_arg":null,"raw_args":true}}"#,
                 "cannot declare positional arguments with raw_args",
+            ),
+            (
+                r#"{"dangling":{"positional_args":[],"stdin_arg":null,"stdin_explicit":true}}"#,
+                "cannot set stdin_explicit without stdin_arg",
             ),
         ] {
             let error = serde_json::from_str::<IpcCommands>(text).unwrap_err();

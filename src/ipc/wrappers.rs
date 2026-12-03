@@ -40,6 +40,7 @@ struct WrapperTemplate<'a> {
     command: &'a str,
     positional_args: &'a [Cow<'static, str>],
     stdin_arg: Option<&'a str>,
+    stdin_explicit: bool,
     raw_args: bool,
 }
 
@@ -133,6 +134,7 @@ fn render_wrapper(command: &str, meta: &CommandMeta) -> Result<String> {
         command,
         positional_args: &meta.positional_args,
         stdin_arg: meta.stdin_arg.as_deref(),
+        stdin_explicit: meta.stdin_explicit,
         raw_args: meta.raw_args,
     }
     .render()?)
@@ -174,7 +176,7 @@ fn write_executable(path: &Path, contents: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ipc::{IpcCommand, IpcContext, IpcRouter, NoArgs};
+    use crate::ipc::{IpcCommand, IpcContext, IpcRouter, NoArgs, StdinArg};
     use serde::Deserialize;
     use std::borrow::Cow;
 
@@ -193,8 +195,8 @@ mod tests {
         fn positional_args(&self) -> Cow<'static, [Cow<'static, str>]> {
             Cow::Borrowed(&[Cow::Borrowed("query")])
         }
-        fn stdin_arg(&self) -> Option<Cow<'static, str>> {
-            Some("input".into())
+        fn stdin_arg(&self) -> Option<StdinArg> {
+            Some(StdinArg::piped("input"))
         }
 
         type Args = SearchArgs;
@@ -235,6 +237,7 @@ mod tests {
             &CommandMeta {
                 positional_args: Cow::Borrowed(&[Cow::Borrowed("query"), Cow::Borrowed("scope")]),
                 stdin_arg: Some(Cow::Borrowed("input")),
+                stdin_explicit: false,
                 raw_args: false,
             },
         )
@@ -249,6 +252,7 @@ mod tests {
             let metadata: CommandMeta = serde_json::from_str(&script).expect("metadata");
             assert_eq!(metadata.positional_args.as_ref(), ["query", "scope"]);
             assert_eq!(metadata.stdin_arg.as_deref(), Some("input"));
+            assert!(!metadata.stdin_explicit);
         }
     }
 
@@ -259,6 +263,7 @@ mod tests {
             &CommandMeta {
                 positional_args: Cow::Borrowed(&[]),
                 stdin_arg: None,
+                stdin_explicit: false,
                 raw_args: false,
             },
         )
@@ -275,6 +280,7 @@ mod tests {
             let metadata: CommandMeta = serde_json::from_str(&script).expect("metadata");
             assert!(metadata.positional_args.is_empty());
             assert!(metadata.stdin_arg.is_none());
+            assert!(!metadata.stdin_explicit);
         }
     }
 
@@ -285,6 +291,7 @@ mod tests {
             &CommandMeta {
                 positional_args: Cow::Borrowed(&[]),
                 stdin_arg: Some(Cow::Borrowed("input")),
+                stdin_explicit: false,
                 raw_args: true,
             },
         )
@@ -294,12 +301,40 @@ mod tests {
         {
             assert!(script.contains("heel-shim\" tool --raw-args --stdin-arg input -- \"$@\""));
             assert!(!script.contains("--positional"));
+            assert!(!script.contains("--stdin-explicit"));
         }
         #[cfg(windows)]
         {
             let metadata: CommandMeta = serde_json::from_str(&script).expect("metadata");
             assert!(metadata.raw_args);
             assert_eq!(metadata.stdin_arg.as_deref(), Some("input"));
+            assert!(!metadata.stdin_explicit);
+        }
+    }
+
+    #[test]
+    fn explicit_stdin_wrappers_pass_stdin_explicit() {
+        let script = render_wrapper(
+            "subagent",
+            &CommandMeta {
+                positional_args: Cow::Borrowed(&[]),
+                stdin_arg: Some(Cow::Borrowed("prompt")),
+                stdin_explicit: true,
+                raw_args: true,
+            },
+        )
+        .expect("renders");
+
+        #[cfg(unix)]
+        assert!(script.contains(
+            "heel-shim\" subagent --raw-args --stdin-arg prompt --stdin-explicit -- \"$@\""
+        ));
+        #[cfg(windows)]
+        {
+            let metadata: CommandMeta = serde_json::from_str(&script).expect("metadata");
+            assert!(metadata.raw_args);
+            assert_eq!(metadata.stdin_arg.as_deref(), Some("prompt"));
+            assert!(metadata.stdin_explicit);
         }
     }
 

@@ -27,6 +27,10 @@ pub struct IpcArgs {
     #[arg(long = "stdin-arg")]
     pub stdin_arg: Option<String>,
 
+    /// Read standard input only when `-` is passed explicitly before `--`.
+    #[arg(long = "stdin-explicit", requires = "stdin_arg")]
+    pub stdin_explicit: bool,
+
     /// Arguments forwarded to the IPC command.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub args: Vec<String>,
@@ -55,6 +59,33 @@ mod tests {
         assert_eq!(args.command, "search");
         assert_eq!(args.positional, ["query"]);
         assert_eq!(args.stdin_arg.as_deref(), Some("input"));
+        assert!(!args.stdin_explicit);
         assert_eq!(args.args, ["rust", "--limit", "3"]);
+    }
+
+    #[test]
+    fn stdin_explicit_parses_with_stdin_arg_and_fails_without_it() {
+        let args = IpcArgs::try_parse_from([
+            "heel-shim",
+            "subagent",
+            "--raw-args",
+            "--stdin-arg",
+            "prompt",
+            "--stdin-explicit",
+            "--",
+            "general",
+            "-",
+        ])
+        .expect("parses");
+
+        assert!(args.raw_args);
+        assert_eq!(args.stdin_arg.as_deref(), Some("prompt"));
+        assert!(args.stdin_explicit);
+        assert_eq!(args.args, ["general", "-"]);
+
+        assert!(
+            IpcArgs::try_parse_from(["heel-shim", "subagent", "--stdin-explicit", "--", "-"])
+                .is_err()
+        );
     }
 }

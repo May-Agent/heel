@@ -72,8 +72,8 @@ impl IpcCommand for Summarize {
     fn name(&self) -> Cow<'static, str> {
         "summarize".into()
     }
-    fn stdin_arg(&self) -> Option<Cow<'static, str>> {
-        Some("text".into())
+    fn stdin_arg(&self) -> Option<heel::ipc::StdinArg> {
+        Some(heel::ipc::StdinArg::piped("text"))
     }
 
     type Args = SummarizeArgs;
