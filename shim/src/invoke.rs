@@ -51,6 +51,26 @@ fn build_params(
     // Raw-args commands own their own parser on the host side; the words are
     // delivered untouched for it to interpret.
     if args.raw_args {
+        if let Some(name) = &args.stdin_arg
+            && !asks_for_help(&args.args)
+        {
+            if args.stdin_explicit {
+                let (forwarded, wants_stdin) = extract_explicit_stdin(&args.args, name);
+                params.insert(
+                    "args".to_string(),
+                    Value::Array(forwarded.into_iter().map(Value::String).collect()),
+                );
+                if wants_stdin {
+                    let content = stdin()?;
+                    params.insert(name.clone(), Value::String(content));
+                }
+                return Ok(params);
+            }
+            let content = stdin()?;
+            if !content.is_empty() {
+                params.insert(name.clone(), Value::String(content));
+            }
+        }
         params.insert(
             "args".to_string(),
             Value::Array(
@@ -60,22 +80,21 @@ fn build_params(
                     .collect(),
             ),
         );
-        if let Some(name) = &args.stdin_arg
-            && !asks_for_help(&args.args)
-        {
-            let content = stdin()?;
-            if !content.is_empty() {
-                params.insert(name.clone(), Value::String(content));
-            }
-        }
         return Ok(params);
     }
 
     let mut positional = args.positional.iter();
     let mut rest = args.args.iter().peekable();
+    let mut explicit_stdin_requested = false;
+    let stdin_name = args.stdin_arg.as_deref();
 
     // Positional values must come first, so stop at the first flag.
     while let Some(value) = rest.peek() {
+        if args.stdin_explicit && *value == "-" && !explicit_stdin_requested {
+            explicit_stdin_requested = true;
+            rest.next();
+            continue;
+        }
         if value.starts_with('-') {
             break;
         }
@@ -90,6 +109,10 @@ fn build_params(
     }
 
     while let Some(flag) = rest.next() {
+        if args.stdin_explicit && flag == "-" && !explicit_stdin_requested {
+            explicit_stdin_requested = true;
+            continue;
+        }
         let Some(name) = flag.strip_prefix("--").filter(|name| !name.is_empty()) else {
             return Err(CliError::UnexpectedArgument {
                 command: args.command.clone(),
@@ -100,7 +123,25 @@ fn build_params(
         // `--name=value` and `--name value` are both accepted; a flag followed
         // by another flag or nothing at all is a boolean.
         if let Some((name, value)) = name.split_once('=') {
+            if args.stdin_explicit
+                && !explicit_stdin_requested
+                && value == "-"
+                && stdin_name.is_some_and(|declared| flag_matches_arg(name, declared))
+            {
+                explicit_stdin_requested = true;
+                continue;
+            }
             params.insert(name.to_string(), Value::String(value.to_string()));
+            continue;
+        }
+
+        if args.stdin_explicit
+            && !explicit_stdin_requested
+            && stdin_name.is_some_and(|declared| flag_matches_arg(name, declared))
+            && rest.peek().is_some_and(|next| *next == "-")
+        {
+            rest.next();
+            explicit_stdin_requested = true;
             continue;
         }
 
@@ -118,18 +159,82 @@ fn build_params(
         && !params.contains_key(name)
         && !asks_for_help(&args.args)
     {
-        let content = stdin()?;
-        if !content.is_empty() {
-            params.insert(name.clone(), Value::String(content));
+        if args.stdin_explicit {
+            if explicit_stdin_requested {
+                let content = stdin()?;
+                params.insert(name.clone(), Value::String(content));
+            }
+        } else {
+            let content = stdin()?;
+            if !content.is_empty() {
+                params.insert(name.clone(), Value::String(content));
+            }
         }
     }
 
     Ok(params)
 }
 
+/// Whether `flag` (already stripped of `--`) names `declared`, treating `-` and `_`
+/// equivalently so `--prompt-body` matches `prompt_body`.
+fn flag_matches_arg(flag: &str, declared: &str) -> bool {
+    flag == declared
+        || (flag.len() == declared.len()
+            && flag
+                .bytes()
+                .zip(declared.bytes())
+                .all(|(a, b)| a == b || (matches!(a, b'-' | b'_') && matches!(b, b'-' | b'_'))))
+}
+
+/// Strip the first explicit `-` placeholder (bare `-`, `--<name> -`, or `--<name>=-`)
+/// before `--`, returning the remaining words and whether stdin was requested.
+fn extract_explicit_stdin(raw_args: &[String], name: &str) -> (Vec<String>, bool) {
+    let mut forwarded = Vec::with_capacity(raw_args.len());
+    let mut wants_stdin = false;
+    let mut i = 0;
+
+    while i < raw_args.len() {
+        let word = &raw_args[i];
+        if word == "--" {
+            forwarded.extend(raw_args[i..].iter().cloned());
+            break;
+        }
+        if !wants_stdin {
+            if word == "-" {
+                wants_stdin = true;
+                i += 1;
+                continue;
+            }
+            if let Some(flag) = word.strip_prefix("--") {
+                if let Some((flag_name, value)) = flag.split_once('=')
+                    && value == "-"
+                    && flag_matches_arg(flag_name, name)
+                {
+                    wants_stdin = true;
+                    i += 1;
+                    continue;
+                }
+                if flag_matches_arg(flag, name)
+                    && raw_args.get(i + 1).is_some_and(|next| next == "-")
+                {
+                    wants_stdin = true;
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        forwarded.push(word.clone());
+        i += 1;
+    }
+
+    (forwarded, wants_stdin)
+}
+
 /// Whether the invocation is asking for help rather than doing work.
 fn asks_for_help(args: &[String]) -> bool {
-    args.iter().any(|arg| arg == "--help" || arg == "-h")
+    args.iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--help" || arg == "-h")
 }
 
 /// Read piped standard input, if any.
@@ -204,6 +309,7 @@ mod tests {
             positional: positional.iter().map(|s| s.to_string()).collect(),
             raw_args: false,
             stdin_arg: stdin_arg.map(str::to_string),
+            stdin_explicit: false,
             args: rest.iter().map(|s| s.to_string()).collect(),
         }
     }
@@ -345,6 +451,125 @@ mod tests {
             Value::Array(vec![Value::String("brief".into())])
         );
         assert_eq!(params["input"], Value::String("piped text".into()));
+    }
+
+    fn explicit_raw(stdin_arg: &str, rest: &[&str]) -> IpcArgs {
+        let mut invocation = args("subagent", &[], Some(stdin_arg), rest);
+        invocation.raw_args = true;
+        invocation.stdin_explicit = true;
+        invocation
+    }
+
+    #[test]
+    fn raw_args_explicit_stdin_reads_on_bare_dash_and_after_flags() {
+        let params = build_params(&explicit_raw("prompt", &["general", "-"]), || {
+            Ok("brief text".to_string())
+        })
+        .expect("builds");
+        assert_eq!(
+            params["args"],
+            Value::Array(vec![Value::String("general".into())])
+        );
+        assert_eq!(params["prompt"], Value::String("brief text".into()));
+
+        let params = build_params(&explicit_raw("prompt", &["--async", "-"]), || {
+            Ok("steered".to_string())
+        })
+        .expect("builds");
+        assert_eq!(
+            params["args"],
+            Value::Array(vec![Value::String("--async".into())])
+        );
+        assert_eq!(params["prompt"], Value::String("steered".into()));
+    }
+
+    #[test]
+    fn raw_args_explicit_stdin_accepts_named_flag_dash_forms() {
+        for rest in [
+            &["general", "--prompt-body", "-"][..],
+            &["general", "--prompt_body", "-"][..],
+            &["general", "--prompt-body=-"][..],
+            &["general", "--prompt_body=-"][..],
+        ] {
+            let params = build_params(&explicit_raw("prompt_body", rest), || {
+                Ok("from stdin".to_string())
+            })
+            .expect("builds");
+            assert_eq!(
+                params["args"],
+                Value::Array(vec![Value::String("general".into())]),
+                "{rest:?}"
+            );
+            assert_eq!(
+                params["prompt_body"],
+                Value::String("from stdin".into()),
+                "{rest:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_args_explicit_stdin_preserves_empty_stdin() {
+        let params =
+            build_params(&explicit_raw("prompt", &["general", "-"]), no_stdin).expect("builds");
+        assert_eq!(
+            params["args"],
+            Value::Array(vec![Value::String("general".into())])
+        );
+        assert_eq!(params["prompt"], Value::String(String::new()));
+    }
+
+    #[test]
+    fn raw_args_explicit_stdin_never_reads_without_dash_or_after_terminator_or_help() {
+        let inline = build_params(
+            &explicit_raw("prompt", &["general", "inline brief"]),
+            || panic!("stdin must not be read without `-`"),
+        )
+        .expect("builds");
+        assert_eq!(
+            inline["args"],
+            Value::Array(vec![
+                Value::String("general".into()),
+                Value::String("inline brief".into()),
+            ])
+        );
+        assert!(!inline.contains_key("prompt"));
+
+        let literal_dash = build_params(&explicit_raw("prompt", &["general", "--", "-"]), || {
+            panic!("stdin must not be read for `-` after `--`")
+        })
+        .expect("builds");
+        assert_eq!(
+            literal_dash["args"],
+            Value::Array(vec![
+                Value::String("general".into()),
+                Value::String("--".into()),
+                Value::String("-".into()),
+            ])
+        );
+        assert!(!literal_dash.contains_key("prompt"));
+
+        let help = build_params(&explicit_raw("prompt", &["general", "-", "--help"]), || {
+            panic!("stdin must not be read when help is requested")
+        })
+        .expect("builds");
+        assert!(!help.contains_key("prompt"));
+    }
+
+    #[test]
+    fn raw_args_explicit_stdin_only_consumes_first_dash() {
+        let params = build_params(&explicit_raw("prompt", &["general", "-", "-"]), || {
+            Ok("brief".to_string())
+        })
+        .expect("builds");
+        assert_eq!(
+            params["args"],
+            Value::Array(vec![
+                Value::String("general".into()),
+                Value::String("-".into()),
+            ])
+        );
+        assert_eq!(params["prompt"], Value::String("brief".into()));
     }
 
     #[test]

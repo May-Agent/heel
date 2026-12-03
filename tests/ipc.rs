@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use heel::ipc::{IpcCommand, IpcContext, IpcError, IpcRouter, NoArgs};
+use heel::ipc::{IpcCommand, IpcContext, IpcError, IpcRouter, NoArgs, StdinArg};
 use heel::{Sandbox, SandboxConfigBuilder};
 use serde::Deserialize;
 
@@ -38,8 +38,8 @@ impl IpcCommand for Echo {
     fn positional_args(&self) -> Cow<'static, [Cow<'static, str>]> {
         Cow::Borrowed(&[Cow::Borrowed("first"), Cow::Borrowed("second")])
     }
-    fn stdin_arg(&self) -> Option<Cow<'static, str>> {
-        Some("piped".into())
+    fn stdin_arg(&self) -> Option<StdinArg> {
+        Some(StdinArg::piped("piped"))
     }
 
     type Args = EchoArgs;
@@ -363,4 +363,93 @@ async fn concurrent_callers_in_different_directories_each_see_their_own() {
             assert_eq!(name, dir);
         }
     }
+}
+
+/// Raw-args command with explicit `-` stdin mode, matching May's `subagent` bridge.
+struct ExplicitPrompt;
+
+#[derive(Debug, Deserialize)]
+struct ExplicitPromptArgs {
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+}
+
+impl IpcCommand for ExplicitPrompt {
+    fn name(&self) -> Cow<'static, str> {
+        "prompt-tool".into()
+    }
+
+    fn raw_args(&self) -> bool {
+        true
+    }
+
+    fn stdin_arg(&self) -> Option<StdinArg> {
+        Some(StdinArg::explicit("prompt"))
+    }
+
+    type Args = ExplicitPromptArgs;
+    type Response = String;
+
+    async fn handle(
+        &self,
+        args: ExplicitPromptArgs,
+        _context: IpcContext,
+    ) -> Result<String, IpcError> {
+        Ok(format!(
+            "args={:?} prompt={:?}",
+            args.args,
+            args.prompt.as_deref().map(str::trim)
+        ))
+    }
+}
+
+#[tokio::test]
+async fn explicit_stdin_reads_on_dash_and_does_not_block_without_dash() {
+    let sandbox = sandbox_with(IpcRouter::new().register(ExplicitPrompt)).await;
+
+    let heredoc = sh(
+        &sandbox,
+        "prompt-tool general - <<'EOF'\n- bullet one\n- bullet two\nEOF",
+    )
+    .await;
+    assert!(heredoc.status.success(), "{}", stderr(&heredoc));
+    assert_eq!(
+        stdout(&heredoc),
+        r#"args=["general"] prompt=Some("- bullet one\n- bullet two")"#
+    );
+
+    let from_file = sh(
+        &sandbox,
+        "printf 'from file\\n' > brief.txt && prompt-tool general --prompt - < brief.txt",
+    )
+    .await;
+    assert!(from_file.status.success(), "{}", stderr(&from_file));
+    assert_eq!(
+        stdout(&from_file),
+        r#"args=["general"] prompt=Some("from file")"#
+    );
+
+    // Inline call without `-` must not read from an open stdin pipe.
+    let mut child = sandbox
+        .command("prompt-tool")
+        .args(["general", "inline text"])
+        .stdin(heel::StdioConfig::Piped)
+        .stdout(heel::StdioConfig::Piped)
+        .stderr(heel::StdioConfig::Piped)
+        .spawn()
+        .await
+        .expect("spawns prompt-tool with open stdin pipe");
+    let _held_stdin = child.take_stdin().expect("piped stdin");
+    let inline = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait_with_output())
+        .await
+        .expect("inline call without `-` must not block on open stdin pipe")
+        .expect("collects output");
+    drop(_held_stdin);
+    assert!(inline.status.success(), "{}", stderr(&inline));
+    assert_eq!(
+        stdout(&inline),
+        r#"args=["general", "inline text"] prompt=None"#
+    );
 }

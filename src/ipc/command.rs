@@ -43,6 +43,44 @@ impl IpcContext {
     }
 }
 
+/// How an IPC command reads standard input into a named argument.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StdinArg {
+    /// Read piped standard input whenever stdin is not a terminal (and the
+    /// invocation is not asking for help).
+    Piped(Cow<'static, str>),
+    /// Read standard input only when `-` is passed explicitly (`-`,
+    /// `--<name> -`, or `--<name>=-`) before `--`.
+    Explicit(Cow<'static, str>),
+}
+
+impl StdinArg {
+    /// Declare an argument filled whenever standard input is piped.
+    pub fn piped(name: impl Into<Cow<'static, str>>) -> Self {
+        Self::Piped(name.into())
+    }
+
+    /// Declare an argument filled from standard input only when `-` is passed.
+    pub fn explicit(name: impl Into<Cow<'static, str>>) -> Self {
+        Self::Explicit(name.into())
+    }
+
+    /// The declared argument name.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Piped(name) | Self::Explicit(name) => name.as_ref(),
+        }
+    }
+
+    /// Consume into the declared argument name and whether `-` is required.
+    pub(crate) fn into_parts(self) -> (Cow<'static, str>, bool) {
+        match self {
+            Self::Piped(name) => (name, false),
+            Self::Explicit(name) => (name, true),
+        }
+    }
+}
+
 /// A command a sandboxed process can invoke on the host.
 ///
 /// The command value itself holds whatever state the handler needs (API
@@ -124,12 +162,15 @@ pub trait IpcCommand: Send + Sync + 'static {
         false
     }
 
-    /// Name of the argument that receives piped standard input.
+    /// How the command receives standard input, if at all.
     ///
-    /// With `Some("input")`, `cat file | summarize "brief"` arrives as
-    /// `--input <file contents> --prompt brief`. Standard input is not read
-    /// when the invocation asks for help.
-    fn stdin_arg(&self) -> Option<Cow<'static, str>> {
+    /// With `Some(StdinArg::piped("input"))`, `cat file | summarize "brief"`
+    /// arrives as `--input <file contents> --prompt brief`. With
+    /// `Some(StdinArg::explicit("prompt"))`, standard input is read only when
+    /// `-` (or `--prompt -` / `--prompt=-`) is passed before `--`, so inline
+    /// calls and other subcommands never block on an open stdin pipe. Standard
+    /// input is never read when the invocation asks for help.
+    fn stdin_arg(&self) -> Option<StdinArg> {
         None
     }
 

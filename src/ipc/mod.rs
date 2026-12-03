@@ -61,7 +61,7 @@ mod wrappers;
 
 // The wire protocol, the client and the endpoint's naming live in `heel-shim`,
 // which the sandboxed side runs; they stay reachable at these paths.
-pub use command::{IpcCommand, IpcContext, NoArgs};
+pub use command::{IpcCommand, IpcContext, NoArgs, StdinArg};
 pub use heel_shim::{CommandMeta, IpcClient, IpcError, IpcRequest, IpcResponse, TcpIpcEndpoint};
 pub use paths::{HEEL_DIR_NAME, SOCKET_NAME, WRAPPER_DIR_NAME};
 pub use router::{IpcCommands, IpcRouter};

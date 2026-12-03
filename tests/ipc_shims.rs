@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::{Output, Stdio};
 
 use futures_lite::io::{AsyncReadExt, AsyncWriteExt};
-use heel::ipc::{IpcCommand, IpcContext, IpcError, IpcRequest, IpcResponse, IpcRouter};
+use heel::ipc::{IpcCommand, IpcContext, IpcError, IpcRequest, IpcResponse, IpcRouter, StdinArg};
 use serde::Deserialize;
 
 #[path = "fixtures/mod.rs"]
@@ -30,8 +30,8 @@ impl IpcCommand for Greet {
     fn positional_args(&self) -> Cow<'static, [Cow<'static, str>]> {
         Cow::Borrowed(&[Cow::Borrowed("name")])
     }
-    fn stdin_arg(&self) -> Option<Cow<'static, str>> {
-        Some("note".into())
+    fn stdin_arg(&self) -> Option<StdinArg> {
+        Some(StdinArg::piped("note"))
     }
 
     type Args = GreetArgs;

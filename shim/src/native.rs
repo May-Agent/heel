@@ -53,6 +53,9 @@ fn command_arguments(
     }
     if let Some(stdin_arg) = metadata.stdin_arg {
         arguments.extend(["--stdin-arg".to_owned(), stdin_arg.into_owned()]);
+        if metadata.stdin_explicit {
+            arguments.push("--stdin-explicit".to_owned());
+        }
     }
     arguments.push("--".to_owned());
     arguments.extend(forwarded);
@@ -124,6 +127,37 @@ mod tests {
             .expect("a command");
 
         assert_eq!(arguments, ["heel-shim", "tool", "--raw-args", "--", "open"]);
+    }
+
+    #[test]
+    fn explicit_stdin_metadata_forwards_the_flag() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let executable = dir.path().join("subagent.exe");
+        std::fs::write(
+            dir.path().join("subagent.json"),
+            r#"{"positional_args":[],"stdin_arg":"prompt","stdin_explicit":true,"raw_args":true}"#,
+        )
+        .expect("writes metadata");
+
+        let arguments =
+            command_arguments(&executable, ["general", "-"].into_iter().map(str::to_owned))
+                .expect("parses")
+                .expect("a command");
+
+        assert_eq!(
+            arguments,
+            [
+                "heel-shim",
+                "subagent",
+                "--raw-args",
+                "--stdin-arg",
+                "prompt",
+                "--stdin-explicit",
+                "--",
+                "general",
+                "-"
+            ]
+        );
     }
 
     #[test]
