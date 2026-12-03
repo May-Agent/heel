@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.8](https://github.com/May-Agent/heel/compare/heel-v0.10.7...heel-v0.10.8) - 2026-12-03
+
+### Added
+
+- *(sandbox)* add SandboxConfigBuilder::allow_loopback_outbound
+
+### Fixed
+
+- *(network)* set NO_PROXY for loopback when allow_loopback_outbound is enabled
+- *(linux)* build embedded heel-shim as static musl from checkout and install
+- *(linux)* allow TCP sockets in seccomp when allow_loopback_outbound is set
+
+### Other
+
+- add explicit '-' stdin mode to heel-shim
+- disable stow test sandbox when running heel's own sandbox suite
+
 ## [0.10.7](https://github.com/May-Agent/heel/compare/heel-v0.10.6...heel-v0.10.7) - 2026-12-01
 
 ### Fixed
