@@ -757,15 +757,14 @@ impl Runner {
                 Reply::SpawnOk(sandbox_pid) => {
                     broker.accept_listener(listener_parent, linux_extra.pty_slave_inode)?;
                     let host_pid = read_cred_pid(&cred_read)?;
-                    Ok(RunnerChild {
-                        runner: Arc::clone(self),
+                    Ok(RunnerChild::new(
+                        Arc::clone(self),
                         host_pid,
                         sandbox_pid,
-                        stdin: host_stdin,
-                        stdout: host_stdout,
-                        stderr: host_stderr,
-                        cached_status: None,
-                    })
+                        host_stdin,
+                        host_stdout,
+                        host_stderr,
+                    ))
                 }
                 Reply::SpawnErr(err) => Err(err),
                 other => Err(io::Error::other(format!(
@@ -780,15 +779,14 @@ impl Runner {
                 let host_pid = read_cred_pid(&cred_read)?;
                 #[cfg(target_os = "macos")]
                 let host_pid = sandbox_pid;
-                Ok(RunnerChild {
-                    runner: Arc::clone(self),
+                Ok(RunnerChild::new(
+                    Arc::clone(self),
                     host_pid,
                     sandbox_pid,
-                    stdin: host_stdin,
-                    stdout: host_stdout,
-                    stderr: host_stderr,
-                    cached_status: None,
-                })
+                    host_stdin,
+                    host_stdout,
+                    host_stderr,
+                ))
             }
             Reply::SpawnErr(err) => Err(err),
             other => Err(io::Error::other(format!(
@@ -903,6 +901,12 @@ pub(crate) struct LinuxSpawnExtra<'a> {
     pub pty_slave_inode: Option<(u64, u64)>,
 }
 
+#[derive(Debug, Default)]
+struct RunnerWaitState {
+    status: Option<ExitStatus>,
+    waiter_active: bool,
+}
+
 /// Process handle backed by a persistent [`Runner`].
 #[derive(Debug)]
 pub(crate) struct RunnerChild {
@@ -912,12 +916,47 @@ pub(crate) struct RunnerChild {
     stdin: Option<File>,
     stdout: Option<File>,
     stderr: Option<File>,
-    cached_status: Option<ExitStatus>,
+    wait: Mutex<RunnerWaitState>,
+    exit_ready: Condvar,
 }
 
 impl RunnerChild {
+    fn new(
+        runner: Arc<Runner>,
+        host_pid: u32,
+        sandbox_pid: u32,
+        stdin: Option<File>,
+        stdout: Option<File>,
+        stderr: Option<File>,
+    ) -> Self {
+        Self {
+            runner,
+            host_pid,
+            sandbox_pid,
+            stdin,
+            stdout,
+            stderr,
+            wait: Mutex::new(RunnerWaitState::default()),
+            exit_ready: Condvar::new(),
+        }
+    }
+
     pub(crate) fn sandbox_id(&self) -> u32 {
         self.sandbox_pid
+    }
+}
+
+impl Drop for RunnerChild {
+    fn drop(&mut self) {
+        if self
+            .wait
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .status
+            .is_none()
+        {
+            let _ = self.runner.mailbox.try_exit(self.sandbox_pid);
+        }
     }
 }
 
@@ -926,30 +965,70 @@ impl ProcessHandle for RunnerChild {
         self.host_pid
     }
 
-    fn wait(&mut self) -> io::Result<ExitStatus> {
-        if let Some(status) = self.cached_status {
-            return Ok(status);
+    fn wait(&self) -> io::Result<ExitStatus> {
+        let mut state = self
+            .wait
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(status) = state.status {
+                return Ok(status);
+            }
+            if !state.waiter_active {
+                state.waiter_active = true;
+                break;
+            }
+            state = self
+                .exit_ready
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        let status = self.runner.mailbox.wait_exit(self.sandbox_pid)?;
-        self.cached_status = Some(status);
-        Ok(status)
+        drop(state);
+
+        let result = self.runner.mailbox.wait_exit(self.sandbox_pid);
+
+        let mut state = self
+            .wait
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Ok(status) = result {
+            state.status = Some(status);
+        }
+        state.waiter_active = false;
+        self.exit_ready.notify_all();
+        result
     }
 
-    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        if let Some(status) = self.cached_status {
+    fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
+        let mut state = self
+            .wait
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(status) = state.status {
             return Ok(Some(status));
         }
+        if state.waiter_active {
+            return Ok(None);
+        }
         if let Some(status) = self.runner.mailbox.try_exit(self.sandbox_pid) {
-            self.cached_status = Some(status);
+            state.status = Some(status);
+            self.exit_ready.notify_all();
             return Ok(Some(status));
         }
         Ok(None)
     }
 
-    fn kill(&mut self) -> io::Result<()> {
-        self.runner.kill_in_runner(self.sandbox_pid)?;
-        let _ = self.wait()?;
-        Ok(())
+    fn signal_kill(&self) -> io::Result<()> {
+        if self
+            .wait
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .status
+            .is_some()
+        {
+            return Ok(());
+        }
+        self.runner.kill_in_runner(self.sandbox_pid)
     }
 
     fn stdin(&mut self) -> &mut Option<File> {

@@ -582,6 +582,10 @@ impl<M: Supervision> SupervisedChild<M> {
     /// Wait for the supervisor, which exits once the command and everything it
     /// left behind have been dealt with.
     ///
+    /// Closes piped standard input, if still owned by this handle, before
+    /// waiting; detach it via [`SupervisedChild::take_stdin`] to keep writing
+    /// while waiting.
+    ///
     /// # Errors
     ///
     /// - [`Error::SupervisedSpawnFailed`] when the command could not be
@@ -592,6 +596,7 @@ impl<M: Supervision> SupervisedChild<M> {
     /// - [`Error::SupervisorLost`] when the supervisor ended without its last
     ///   report (it was killed from outside, so the tree may still be running).
     pub async fn wait(&mut self) -> Result<M::Exit> {
+        drop(self.child.take_stdin());
         let pid = self.child.id();
         let reaper = Arc::clone(&self.control.shared);
         let shared = Arc::clone(&self.control.shared);

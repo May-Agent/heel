@@ -82,14 +82,14 @@ fn cmd(fixture: &LaunchFixture, args: &[&str], stdio: Stdio) -> AppContainerChil
 #[test]
 fn zero_capability_launch_with_inherited_stdio() {
     let fixture = LaunchFixture::new();
-    let mut child = cmd(&fixture, &["/D", "/S", "/C", "exit 0"], Stdio::Inherit);
+    let child = cmd(&fixture, &["/D", "/S", "/C", "exit 0"], Stdio::Inherit);
     assert!(child.wait().expect("native launch wait").success());
 }
 
 #[test]
 fn zero_capability_launch_with_null_stdio() {
     let fixture = LaunchFixture::new();
-    let mut child = cmd(&fixture, &["/D", "/S", "/C", "exit 0"], Stdio::Null);
+    let child = cmd(&fixture, &["/D", "/S", "/C", "exit 0"], Stdio::Null);
     assert!(child.wait().expect("native launch wait").success());
 }
 
