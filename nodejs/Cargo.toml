@@ -29,7 +29,7 @@ napi = { version = "2", default-features = false, features = [
 napi-derive = "2"
 
 # Async runtime (required for NAPI tokio_rt)
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 executor-core = { version = "0.7", features = ["tokio"] }
 
 [build-dependencies]

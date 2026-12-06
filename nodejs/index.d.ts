@@ -170,6 +170,8 @@ export declare class ChildProcessJs {
   tryWait(): Promise<ExitStatusJs | null>
   /** Write data to the process stdin */
   writeStdin(data: Buffer): Promise<void>
+  /** Close the process stdin pipe so the child observes EOF */
+  closeStdin(): Promise<void>
   /** Read available data from stdout (non-blocking) */
   readStdout(maxBytes: number): Promise<Buffer>
   /** Read available data from stderr (non-blocking) */
