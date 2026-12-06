@@ -139,47 +139,40 @@ async fn cancelling_wait_repeatedly_still_returns_exit_status() {
     let sandbox = default_sandbox().await;
 
     #[cfg(unix)]
-    let (mut child, writer_task) = {
-        let child = sandbox
-            .command("/bin/sh")
-            .args(["-c", "sleep 0.25; exit 42"])
-            .stdin(StdioConfig::Null)
-            .stdout(StdioConfig::Null)
-            .stderr(StdioConfig::Null)
-            .spawn()
-            .await
-            .expect("spawns short sleeper");
-        (child, None::<tokio::task::JoinHandle<()>>)
-    };
+    let mut child = sandbox
+        .command("/bin/sh")
+        .args(["-c", "cat >/dev/null; exit 42"])
+        .stdin(StdioConfig::Piped)
+        .stdout(StdioConfig::Null)
+        .stderr(StdioConfig::Null)
+        .spawn()
+        .await
+        .expect("spawns gated child");
 
     #[cfg(windows)]
-    let (mut child, writer_task) = {
-        let mut child = spawn_eof_reader(&sandbox).await;
-        let mut stdin = child.take_stdin().expect("piped stdin");
-        let task = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            stdin.write_all(b"done\r\n").expect("write stdin");
-            drop(stdin);
-        });
-        (child, Some(task))
-    };
+    let mut child = spawn_eof_reader(&sandbox).await;
+
+    // Holding the detached stdin pipe open guarantees the child cannot exit
+    // while we cancel `wait()` repeatedly, avoiding any wall-clock race.
+    let mut stdin = child.take_stdin().expect("piped stdin");
 
     for _ in 0..2 {
         let timed_out = tokio::time::timeout(Duration::from_millis(30), child.wait()).await;
         assert!(timed_out.is_err(), "wait must time out before child exits");
     }
 
+    stdin.write_all(b"done\r\n").expect("write stdin");
+    drop(stdin);
+
     let status = tokio::time::timeout(BOUND, child.wait())
         .await
         .expect("final wait must complete")
         .expect("final wait must succeed");
 
-    if let Some(task) = writer_task {
-        task.await.expect("writer finishes");
-        assert!(status.success(), "eof reader must exit cleanly");
-    } else {
-        assert_eq!(status.code(), Some(42));
-    }
+    #[cfg(unix)]
+    assert_eq!(status.code(), Some(42));
+    #[cfg(windows)]
+    assert!(status.success(), "eof reader must exit cleanly");
 }
 
 #[cfg(unix)]
