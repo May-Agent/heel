@@ -6,7 +6,7 @@ use std::process::Output;
 use crate::command::StdioConfig;
 use crate::config::SandboxConfigData;
 use crate::error::Result;
-pub use child::Child;
+pub use child::{Child, ChildControl};
 pub use pty::PtyMaster;
 
 /// Whether two environment variable names are equal under host rules.

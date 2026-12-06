@@ -88,20 +88,20 @@ impl ProcessHandle for AppContainerChild {
         self.pid
     }
 
-    fn wait(&mut self) -> io::Result<ExitStatus> {
+    fn wait(&self) -> io::Result<ExitStatus> {
         self.wait_for(INFINITE)?;
         let code = self.exit_code()?.unwrap_or_default();
         Ok(ExitStatus::from_raw(code))
     }
 
-    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+    fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
         if !self.wait_for(0)? {
             return Ok(None);
         }
         Ok(self.exit_code()?.map(ExitStatus::from_raw))
     }
 
-    fn kill(&mut self) -> io::Result<()> {
+    fn signal_kill(&self) -> io::Result<()> {
         // Terminating the job takes the whole process tree, which is what the
         // other backends do by signalling a process group.
         // SAFETY: the guard owns the job handle for as long as it lives.
@@ -113,7 +113,6 @@ impl ProcessHandle for AppContainerChild {
             return Err(io::Error::other("cannot terminate the sandboxed process"));
         }
 
-        self.wait_for(INFINITE)?;
         Ok(())
     }
 

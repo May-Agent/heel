@@ -398,7 +398,7 @@ impl<'a> Command<'a> {
             drop((inherited_ctl, inherited_cred));
 
             let sup_pid = child.id();
-            let reaper = child.take_reaper()?;
+            let reaper = child.take_reaper();
             shared.set_reaper(reaper);
 
             let wait_shared = std::sync::Arc::clone(&shared);
@@ -559,7 +559,7 @@ impl<'a> Command<'a> {
         drop((inherited_ctl, inherited_cred, pty.slave));
 
         let sup_pid = child.id();
-        let reaper = child.take_reaper()?;
+        let reaper = child.take_reaper();
         shared.set_reaper(reaper);
 
         let wait_shared = std::sync::Arc::clone(&shared);
