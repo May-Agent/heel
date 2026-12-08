@@ -102,7 +102,9 @@ pub(crate) struct Broker {
     sandbox_rules: RwLock<Vec<Planned>>,
     /// Directories holding pre-created inode pools, preserved across policy updates.
     pool_dirs: Vec<PathBuf>,
-    denylists: bool,
+    /// Whether this broker intercepts file calls (denylists or strict-mode
+    /// file-read denial auditing).
+    files_brokered: bool,
 }
 
 /// `/proc/sys/kernel/yama/ptrace_scope`, when Yama is loaded.
@@ -254,66 +256,69 @@ impl Broker {
         sink: Arc<DenialSink>,
     ) -> Result<Option<(Self, PreparedRuleset)>> {
         let denylists = config.read_denylist().is_some() || config.write_denylist().is_some();
-        if !denylists && proxy_port.is_none() && !config.allow_loopback_outbound() {
+        let audit_strict_reads = config.filesystem_strict() && config.audit_file_read_denials();
+        let files_brokered = denylists || audit_strict_reads;
+        if !files_brokered && proxy_port.is_none() && !config.allow_loopback_outbound() {
             return Ok(None);
         }
         notify::check_sizes()?;
         check_ptrace_scope()?;
 
         let abi = REQUIRED_ABI;
-        let (sandbox_ruleset, sandbox_rules, guard, pool, pool_dirs, held, coverage) = if denylists
-        {
-            let plan = landlock_rules::plan(config);
-            let (prepared, held) = prepare_on_a_thread(config, &plan, abi)?;
-            let Prepared {
-                carved,
-                guard,
-                pool,
-            } = prepared;
-            let pool_dirs = pool.as_ref().map_or_else(Vec::new, PoolPlan::directories);
-            let sandbox_rules = without_writes(&carved.rules, abi);
-            let mut sandbox_ruleset = landlock_rules::instantiate(&sandbox_rules, proxy_port, abi)?;
-            sandbox_ruleset.grant_dev_tty()?;
-            let reads = landlock_rules::read_rights(abi);
-            if let Some(pool) = &pool {
-                pool.grant(&held, &mut |fd, access| {
-                    let access = access & reads;
-                    if access.is_empty() {
-                        Ok(())
-                    } else {
-                        sandbox_ruleset.add_inode(fd, access, abi)
-                    }
-                })?;
-            }
-            let coverage = Coverage {
-                files: true,
-                reads: read_coverage(guard.watches_reads(), config.audit_file_read_denials()),
+        let (sandbox_ruleset, sandbox_rules, guard, pool, pool_dirs, held, coverage) =
+            if files_brokered {
+                let plan = landlock_rules::plan(config);
+                let (prepared, held) = prepare_on_a_thread(config, &plan, abi)?;
+                let Prepared {
+                    carved,
+                    guard,
+                    pool,
+                } = prepared;
+                let pool_dirs = pool.as_ref().map_or_else(Vec::new, PoolPlan::directories);
+                let sandbox_rules = without_writes(&carved.rules, abi);
+                let mut sandbox_ruleset =
+                    landlock_rules::instantiate(&sandbox_rules, proxy_port, abi)?;
+                sandbox_ruleset.grant_dev_tty()?;
+                let reads = landlock_rules::read_rights(abi);
+                if let Some(pool) = &pool {
+                    pool.grant(&held, &mut |fd, access| {
+                        let access = access & reads;
+                        if access.is_empty() {
+                            Ok(())
+                        } else {
+                            sandbox_ruleset.add_inode(fd, access, abi)
+                        }
+                    })?;
+                }
+                let coverage = Coverage {
+                    files: true,
+                    reads: read_coverage(guard.watches_reads(), config.audit_file_read_denials()),
+                };
+                (
+                    sandbox_ruleset,
+                    sandbox_rules,
+                    guard,
+                    pool,
+                    pool_dirs,
+                    held,
+                    coverage,
+                )
+            } else {
+                let plan = landlock_rules::plan(config);
+                let guard = Guard::new(config, &plan, HashSet::new(), Vec::new())?;
+                (
+                    landlock_rules::instantiate(&plan, proxy_port, abi)?,
+                    plan,
+                    guard,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Coverage {
+                        files: false,
+                        reads: ReadCoverage::None,
+                    },
+                )
             };
-            (
-                sandbox_ruleset,
-                sandbox_rules,
-                guard,
-                pool,
-                pool_dirs,
-                held,
-                coverage,
-            )
-        } else {
-            let plan = landlock_rules::plan(config);
-            let guard = Guard::new(config, &plan, HashSet::new(), Vec::new())?;
-            (
-                landlock_rules::instantiate(&plan, proxy_port, abi)?,
-                plan,
-                guard,
-                None,
-                Vec::new(),
-                Vec::new(),
-                Coverage {
-                    files: false,
-                    reads: ReadCoverage::None,
-                },
-            )
-        };
 
         let program_bytes = RwLock::new(encode_coverage_program(coverage)?);
 
@@ -346,7 +351,7 @@ impl Broker {
             .map_err(|_| Error::InitFailed("the broker's launcher exited".to_owned()))?
             .map_err(|error| Error::InitFailed(error.to_string()))?;
 
-        tracing::info!(full = denylists, "broker started");
+        tracing::info!(full = files_brokered, "broker started");
         Ok(Some((
             Self {
                 program_bytes,
@@ -354,7 +359,7 @@ impl Broker {
                 guard,
                 sandbox_rules,
                 pool_dirs,
-                denylists,
+                files_brokered,
             },
             sandbox_ruleset,
         )))
@@ -370,7 +375,7 @@ impl Broker {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let mut ruleset = landlock_rules::instantiate(&rules, proxy_port, abi)?;
-        if self.denylists {
+        if self.files_brokered {
             ruleset.grant_dev_tty()?;
             let ruleset_fd = ruleset.duplicate_fd()?;
             let (reply_tx, reply_rx) = channel();
@@ -447,7 +452,7 @@ impl Broker {
     ) -> Result<PreparedRuleset> {
         let abi = REQUIRED_ABI;
         let plan = landlock_rules::plan(config);
-        if !self.denylists {
+        if !self.files_brokered {
             let new_guard = Guard::new(config, &plan, HashSet::new(), Vec::new())?;
             let ruleset = landlock_rules::build_ruleset(config, proxy_port)?;
             *self
