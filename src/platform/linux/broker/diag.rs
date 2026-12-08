@@ -241,7 +241,7 @@ mod tests {
         ),
         (
             "mod.rs",
-            "tracing::info!(full = denylists, \"broker started\");",
+            "tracing::info!(full = files_brokered, \"broker started\");",
         ),
     ];
 
