@@ -54,6 +54,13 @@ pub(crate) struct Guard {
     writable_file_system: bool,
     writable_dirs: Vec<PathBuf>,
     writable_files: Vec<PathBuf>,
+    /// Positive read allowlist (from `landlock_rules::plan`), checked by the
+    /// broker when `filesystem_strict(true)` and `audit_file_read_denials(true)`
+    /// are both set so Landlock allowlist read refusals are recorded alongside
+    /// denylist refusals.
+    readable_dirs: Vec<PathBuf>,
+    readable_files: Vec<PathBuf>,
+    audit_strict_reads: bool,
     mounts: Vec<Mount>,
     reads_denied: bool,
     writes_denied: bool,
@@ -190,6 +197,8 @@ impl Guard {
         let read_only = crate::platform::linux::landlock_rules::read_rights(abi);
         let mut raw_dirs = pool_dirs.clone();
         let mut raw_files = Vec::new();
+        let mut raw_read_dirs = pool_dirs.clone();
+        let mut raw_read_files = Vec::new();
         for rule in plan {
             if !(rule.access & !read_only).is_empty() {
                 if std::fs::symlink_metadata(&rule.path).is_ok_and(|m| m.is_dir()) {
@@ -198,9 +207,26 @@ impl Guard {
                     raw_files.push(rule.path.clone());
                 }
             }
+            if !(rule.access & read_only).is_empty() {
+                let resolved =
+                    std::fs::canonicalize(&rule.path).unwrap_or_else(|_| rule.path.clone());
+                for candidate in [rule.path.clone(), resolved] {
+                    if let Ok(meta) = std::fs::metadata(&candidate) {
+                        if meta.is_dir() {
+                            if !raw_read_dirs.contains(&candidate) {
+                                raw_read_dirs.push(candidate);
+                            }
+                        } else if !raw_read_files.contains(&candidate) {
+                            raw_read_files.push(candidate);
+                        }
+                    }
+                }
+            }
         }
         let writable_dirs = expand(&raw_dirs, &mounts);
         let writable_files = expand(&raw_files, &mounts);
+        let readable_dirs = expand(&raw_read_dirs, &mounts);
+        let readable_files = expand(&raw_read_files, &mounts);
 
         let mut guard = Self {
             ancestors,
@@ -209,6 +235,9 @@ impl Guard {
             writable_file_system: config.writable_file_system(),
             writable_dirs,
             writable_files,
+            readable_dirs,
+            readable_files,
+            audit_strict_reads: config.filesystem_strict() && config.audit_file_read_denials(),
             mounts: Vec::new(),
             ..Self::default()
         };
@@ -274,10 +303,27 @@ impl Guard {
                 .any(|root| path_starts_with_bytes(dir, root))
     }
 
-    /// Whether a read denylist is configured, so that brokered read-only opens
-    /// and unix-socket restrictions apply.
+    /// Whether `path` may be read under the positive sandbox policy.
+    pub(crate) fn can_read(&self, path: &Path) -> bool {
+        self.writable_file_system
+            || self
+                .readable_dirs
+                .iter()
+                .any(|dir| path_starts_with_bytes(path, dir))
+            || self.readable_files.iter().any(|file| file == path)
+            || self.ipc_socket.as_deref() == Some(path)
+    }
+
+    /// Whether strict-mode allowlist read denials should be audited by the
+    /// broker.
+    pub(crate) fn audit_strict_reads(&self) -> bool {
+        self.audit_strict_reads
+    }
+
+    /// Whether read-only opens enter the broker (either because a read denylist
+    /// is configured or because strict-mode file read auditing is enabled).
     pub(crate) fn watches_reads(&self) -> bool {
-        self.reads_denied
+        self.reads_denied || self.audit_strict_reads
     }
 
     /// Whether `path` is below a credential store.

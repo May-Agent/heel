@@ -963,12 +963,14 @@ impl<N: NetworkPolicy, I> SandboxConfigBuilder<N, I> {
     /// Whether the Linux broker also intercepts non-directory read-only opens
     /// (`false` by default). Ignored on macOS and Windows.
     ///
-    /// On Linux, Landlock enforces [`ReadDenylist`] for all file reads in the
+    /// On Linux, Landlock enforces [`ReadDenylist`] and
+    /// [`filesystem_strict`](Self::filesystem_strict) for file reads in the
     /// kernel without seccomp. By default the broker intercepts write/mutating
     /// opens and `O_DIRECTORY` opens, keeping ancestor directories listable via
     /// `opendir`/`read_dir` and recording write, network, and directory-read
     /// denials. Setting this to `true` also intercepts non-directory `O_RDONLY`
-    /// opens so regular-file `file-read-data` denials appear in
+    /// opens so regular-file `file-read-data` denials (both denylist hits and
+    /// ungranted reads under `filesystem_strict(true)`) appear in
     /// [`Sandbox::record_denials`](crate::Sandbox::record_denials) and raw
     /// `open(ancestor_dir, O_RDONLY)` without `O_DIRECTORY` is also brokered.
     pub fn audit_file_read_denials(mut self, enabled: bool) -> Self {

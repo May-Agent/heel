@@ -924,6 +924,111 @@ async fn audit_file_read_denials_covers_fast_path_symlinks_dangling_targets_and_
     }
 }
 
+#[tokio::test]
+async fn strict_mode_audit_records_ungranted_file_reads_with_and_without_denylist() {
+    let probe = probe();
+    let (_guard, root) = home(&[".ssh/id_ed25519", "granted/ok.txt"]);
+    let outside_dir = fixtures::tempdir();
+    let outside_root = std::fs::canonicalize(outside_dir.path()).unwrap();
+    let outside_file = outside_root.join("ungranted.txt");
+    let outside_missing = outside_root.join("missing.txt");
+    std::fs::write(&outside_file, "secret").unwrap();
+    let granted_dir = root.join("granted");
+    let granted_file = granted_dir.join("ok.txt");
+    let probe_dir = std::fs::canonicalize(probe.binary.parent().unwrap()).unwrap();
+
+    // Case 1: filesystem_strict(true) + audit_file_read_denials(true) + ReadDenylist
+    // records ungranted reads outside the denylist as file-read-data.
+    let builder_with_denylist = SandboxConfigBuilder::<DenyAll>::default()
+        .filesystem_strict(true)
+        .audit_file_read_denials(true)
+        .read_denylist(ReadDenylist::credentials().home(&root))
+        .readable(heel::ResolvedPath::new(&granted_dir).unwrap())
+        .executable(heel::ResolvedPath::new(&probe_dir).unwrap());
+    let sandbox = start(builder_with_denylist).await;
+    let recorder = sandbox.record_denials().await.unwrap();
+
+    assert_eq!(
+        ask(&sandbox, &probe, &["read", granted_file.to_str().unwrap()]).await,
+        "ok",
+        "granted file read must succeed"
+    );
+    assert_errno(
+        &ask(&sandbox, &probe, &["read", outside_file.to_str().unwrap()]).await,
+        EACCES,
+        "ungranted file read with denylist",
+    );
+    assert_errno(
+        &ask(
+            &sandbox,
+            &probe,
+            &["read", outside_missing.to_str().unwrap()],
+        )
+        .await,
+        EACCES,
+        "ungranted missing file read with denylist",
+    );
+
+    let denials = recorder.finish().await.unwrap();
+    for path in [&outside_file, &outside_missing] {
+        assert!(
+            denials
+                .iter()
+                .any(|d| d.operation == "file-read-data" && d.target == path.display().to_string()),
+            "expected file-read-data denial for {}: {denials:#?}",
+            path.display()
+        );
+    }
+
+    // Case 2: filesystem_strict(true) + audit_file_read_denials(true) WITHOUT
+    // any ReadDenylist still starts the broker, records ungranted reads, and
+    // honors live grants.
+    let builder_no_denylist = SandboxConfigBuilder::<DenyAll>::default()
+        .filesystem_strict(true)
+        .audit_file_read_denials(true)
+        .readable(heel::ResolvedPath::new(&granted_dir).unwrap())
+        .executable(heel::ResolvedPath::new(&probe_dir).unwrap());
+    let sandbox = start(builder_no_denylist).await;
+    let recorder = sandbox.record_denials().await.unwrap();
+
+    assert_eq!(
+        ask(&sandbox, &probe, &["read", granted_file.to_str().unwrap()]).await,
+        "ok",
+        "granted file read without denylist must succeed"
+    );
+    assert_errno(
+        &ask(&sandbox, &probe, &["read", outside_file.to_str().unwrap()]).await,
+        EACCES,
+        "ungranted file read without denylist",
+    );
+    let denials = recorder.finish().await.unwrap();
+    assert!(
+        denials.iter().any(|d| {
+            d.operation == "file-read-data" && d.target == outside_file.display().to_string()
+        }),
+        "expected file-read-data denial without denylist: {denials:#?}"
+    );
+
+    sandbox
+        .grant([heel::Grant::new(
+            heel::ResolvedPath::new(&outside_root).unwrap(),
+            heel::Access::READ,
+        )])
+        .await
+        .expect("live grant succeeds");
+    let recorder = sandbox.record_denials().await.unwrap();
+    assert_eq!(
+        ask(&sandbox, &probe, &["read", outside_file.to_str().unwrap()]).await,
+        "ok",
+        "live-granted file read must succeed"
+    );
+    let denials = recorder.finish().await.unwrap();
+    assert!(
+        denials.is_empty(),
+        "live-granted file read should record no denials: {denials:#?}"
+    );
+}
+
 // -- #107 -----------------------------------------------------------------
 
 #[cfg(target_arch = "x86_64")]

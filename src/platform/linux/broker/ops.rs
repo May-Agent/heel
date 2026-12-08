@@ -352,7 +352,7 @@ fn open_with(
     let by_path = flags & libc::O_PATH as u32 != 0;
     let tmpfile = flags & libc::O_TMPFILE as u32 == libc::O_TMPFILE as u32;
     if by_path || (flags & WRITE_OPEN_FLAGS == 0 && !tmpfile) {
-        return open_read(ctx, call, dirfd, path, flags, resolve);
+        return open_read(ctx, call, dirfd, path, flags, resolve, by_path);
     }
     if tmpfile {
         return open_tmpfile(ctx, call, dirfd, path, flags, mode, resolve);
@@ -380,6 +380,7 @@ fn open_read(
     path: usize,
     flags: u32,
     resolve_flags: ResolveFlags,
+    by_path: bool,
 ) -> Out {
     let shared = ctx.shared();
     if !shared.guard().watches_reads() {
@@ -407,7 +408,16 @@ fn open_read(
         {
             let target = Path::new(OsStr::from_bytes(real));
             let g = shared.guard();
-            if g.read_denied(target) {
+            let strict_denied = !by_path
+                && g.audit_strict_reads()
+                && !g.can_read(target)
+                && !g.is_ancestor(target)
+                && !matches!(
+                    (shared.pty_slave_inode(), rustix::fs::fstat(&fd)),
+                    (Some(slave), Ok(stat))
+                        if is(&stat, FileType::CharacterDevice) && identity(&stat) == slave
+                );
+            if g.read_denied(target) || strict_denied {
                 if call.caller.still_valid().is_err() {
                     return Ok(Reply::Continue);
                 }
@@ -417,7 +427,7 @@ fn open_read(
                 return Ok(Reply::Continue);
             }
             drop(fd);
-            return open_read_ancestor(ctx, call, dirfd, &bytes, flags, resolve_flags);
+            return open_read_ancestor(ctx, call, dirfd, &bytes, flags, resolve_flags, by_path);
         }
     }
     // Anything this cannot resolve is the kernel's to answer.
@@ -434,7 +444,20 @@ fn open_read(
     let target = place.target();
     let (denied, is_anc) = {
         let g = shared.guard();
-        (g.read_denied(&target), g.is_ancestor(&target))
+        let is_anc = g.is_ancestor(&target);
+        let strict_denied = !by_path
+            && g.audit_strict_reads()
+            && !g.can_read(&target)
+            && !is_anc
+            && !matches!(
+                (
+                    shared.pty_slave_inode(),
+                    rustix::fs::statat(&place.parent, place.kernel_name(), AtFlags::SYMLINK_NOFOLLOW),
+                ),
+                (Some(slave), Ok(stat))
+                    if is(&stat, FileType::CharacterDevice) && identity(&stat) == slave
+            );
+        (g.read_denied(&target) || strict_denied, is_anc)
     };
     if denied {
         if call.caller.still_valid().is_err() {
@@ -443,7 +466,7 @@ fn open_read(
         return Err(refuse(ctx, call, Operation::ReadData, &target));
     }
     if is_anc {
-        return open_read_ancestor(ctx, call, dirfd, &bytes, flags, resolve_flags);
+        return open_read_ancestor(ctx, call, dirfd, &bytes, flags, resolve_flags, by_path);
     }
     Ok(Reply::Continue)
 }
@@ -455,6 +478,7 @@ fn open_read_ancestor(
     bytes: &[u8],
     flags: u32,
     resolve_flags: ResolveFlags,
+    by_path: bool,
 ) -> Out {
     if call.caller.still_valid().is_err() {
         return Ok(Reply::Continue);
@@ -474,7 +498,9 @@ fn open_read_ancestor(
     let target = place.target();
     let (denied, is_anc) = {
         let g = shared.guard();
-        (g.read_denied(&target), g.is_ancestor(&target))
+        let is_anc = g.is_ancestor(&target);
+        let strict_denied = !by_path && g.audit_strict_reads() && !g.can_read(&target) && !is_anc;
+        (g.read_denied(&target) || strict_denied, is_anc)
     };
     if denied {
         if call.caller.still_valid().is_err() {
