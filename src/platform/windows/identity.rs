@@ -180,21 +180,30 @@ pub(crate) fn ensure_persistent_grants(
             if ancestor.parent().is_none() {
                 continue;
             }
-            let name = acl::unredirected_name(ancestor).map_err(Win32Failure::grant_at(
+            let opened = acl::open(ancestor).map_err(Win32Failure::grant_at(
                 "resolve persistent grant ancestor",
                 ancestor,
             ))?;
+            let name = opened.name().to_owned();
             let ancestor_path = Path::new(&name);
-            if container::persistent_ancestor_is_open(profile, ancestor_path).map_err(
-                Win32Failure::io_at("check persistent grant ancestor", ancestor_path),
-            )? {
+            if container::opened_ancestor_is_open(profile, &opened).map_err(Win32Failure::io_at(
+                "check persistent grant ancestor",
+                ancestor_path,
+            ))? {
+                continue;
+            }
+            if !opened.can_write_dacl() && acl::caller_bypasses_traverse_checking() {
+                tracing::debug!(
+                    path = %name,
+                    "persistent grant ancestor DACL is not writable; relying on SeChangeNotifyPrivilege for traverse"
+                );
                 continue;
             }
             if !record.ancestors.contains(&name) {
                 record.ancestors.push(name.clone());
                 write_records(&record_path, &record)?;
             }
-            container::grant_persistent_ancestor(profile, ancestor_path).map_err(
+            container::grant_opened_persistent_ancestor(profile, &opened).map_err(
                 Win32Failure::grant_at("grant persistent ancestor", ancestor_path),
             )?;
         }

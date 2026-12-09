@@ -15,7 +15,7 @@ use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 
-use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HANDLE, WIN32_ERROR};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HANDLE, LUID, WIN32_ERROR};
 #[cfg(test)]
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
 #[cfg(test)]
@@ -32,11 +32,13 @@ use windows::Win32::Security::Authorization::{
 use windows::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_FLAGS, ACE_HEADER, ACL, CONTAINER_INHERIT_ACE,
     DACL_SECURITY_INFORMATION, EqualSid, GENERIC_MAPPING, GetAce, GetSecurityDescriptorControl,
-    INHERIT_ONLY_ACE, INHERITED_ACE, InitializeSecurityDescriptor, MapGenericMask,
-    OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SE_DACL_AUTO_INHERIT_REQ,
-    SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SECURITY_DESCRIPTOR, SECURITY_DESCRIPTOR_CONTROL,
-    SetFileSecurityW, SetKernelObjectSecurity, SetSecurityDescriptorControl,
-    SetSecurityDescriptorDacl,
+    GetTokenInformation, INHERIT_ONLY_ACE, INHERITED_ACE, InitializeSecurityDescriptor,
+    LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, MapGenericMask, OBJECT_INHERIT_ACE,
+    PSECURITY_DESCRIPTOR, PSID, SE_CHANGE_NOTIFY_NAME, SE_DACL_AUTO_INHERIT_REQ,
+    SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SE_PRIVILEGE_ENABLED, SECURITY_DESCRIPTOR,
+    SECURITY_DESCRIPTOR_CONTROL, SetFileSecurityW, SetKernelObjectSecurity,
+    SetSecurityDescriptorControl, SetSecurityDescriptorDacl, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    TokenPrivileges,
 };
 #[cfg(test)]
 use windows::Win32::Storage::FileSystem::FILE_TRAVERSE;
@@ -52,6 +54,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{PCWSTR, PWSTR};
 
 use super::{LocalBuffer, machine_lock};
@@ -335,6 +338,7 @@ pub(crate) struct Opened {
     handle: OwnedHandle,
     name: String,
     directory: bool,
+    writable_dacl: bool,
 }
 
 /// Open `path` without following a reparse point in its last component.
@@ -516,6 +520,82 @@ fn open_unredirected(path: &Path, access: u32) -> io::Result<Opened> {
         handle,
         name: actual,
         directory: tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
+        writable_dacl: access & WRITE_DAC.0 != 0,
+    })
+}
+
+/// Whether the current process token holds `SeChangeNotifyPrivilege` ("Bypass
+/// traverse checking") enabled.
+///
+/// Standard Windows user tokens (and AppContainer tokens spawned from them)
+/// carry `SeChangeNotifyPrivilege` enabled by default, so the I/O Manager does
+/// not require `FILE_TRAVERSE` ACEs on system ancestor directories such as
+/// `C:\Users` whose DACLs non-administrators cannot edit. If the query fails,
+/// returns `false` so ancestor grants remain strict.
+pub(crate) fn caller_bypasses_traverse_checking() -> bool {
+    let mut raw_token = HANDLE::default();
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for the calling
+    // process, and `raw_token` is a valid out-parameter.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) }.is_err() {
+        return false;
+    }
+    // SAFETY: `raw_token` was just opened by `OpenProcessToken` and is closed
+    // once when `token` drops.
+    let token = unsafe { OwnedHandle::from_raw_handle(raw_token.0.cast()) };
+
+    let mut target_luid = LUID::default();
+    // SAFETY: `SE_CHANGE_NOTIFY_NAME` is a valid static wide string and
+    // `target_luid` is a valid out-parameter.
+    if unsafe { LookupPrivilegeValueW(PCWSTR::null(), SE_CHANGE_NOTIFY_NAME, &mut target_luid) }
+        .is_err()
+    {
+        return false;
+    }
+
+    let mut required = 0u32;
+    // SAFETY: querying required buffer size with a null buffer is documented.
+    let _ = unsafe { GetTokenInformation(raw(&token), TokenPrivileges, None, 0, &mut required) };
+    if required == 0 {
+        return false;
+    }
+    let word_count = usize::try_from(required)
+        .unwrap_or(0)
+        .div_ceil(std::mem::size_of::<u64>());
+    let mut buffer = vec![0u64; word_count];
+    // SAFETY: `buffer` is aligned to 8 bytes (>= align_of::<TOKEN_PRIVILEGES>())
+    // and at least `required` bytes long.
+    if unsafe {
+        GetTokenInformation(
+            raw(&token),
+            TokenPrivileges,
+            Some(buffer.as_mut_ptr().cast()),
+            required,
+            &mut required,
+        )
+    }
+    .is_err()
+    {
+        return false;
+    }
+    let header_size = std::mem::size_of::<u32>();
+    let entry_size = std::mem::size_of::<LUID_AND_ATTRIBUTES>();
+    let byte_len = usize::try_from(required).unwrap_or(0);
+    if byte_len < header_size {
+        return false;
+    }
+    // SAFETY: `buffer` holds a valid `TOKEN_PRIVILEGES` struct filled by
+    // `GetTokenInformation`.
+    let tp = unsafe { &*(buffer.as_ptr().cast::<TOKEN_PRIVILEGES>()) };
+    let count = usize::try_from(tp.PrivilegeCount).unwrap_or(0);
+    let max_entries = (byte_len - header_size) / entry_size;
+    let entries_len = count.min(max_entries);
+    // SAFETY: `tp.Privileges` starts an inline array of `entries_len`
+    // initialized `LUID_AND_ATTRIBUTES` within `buffer`.
+    let entries = unsafe { std::slice::from_raw_parts(tp.Privileges.as_ptr(), entries_len) };
+    entries.iter().any(|entry| {
+        entry.Luid.LowPart == target_luid.LowPart
+            && entry.Luid.HighPart == target_luid.HighPart
+            && entry.Attributes.contains(SE_PRIVILEGE_ENABLED)
     })
 }
 
@@ -545,6 +625,16 @@ impl Opened {
     /// Whether the object is a directory.
     pub(crate) fn is_directory(&self) -> bool {
         self.directory
+    }
+
+    /// Whether the handle was opened with `WRITE_DAC`.
+    pub(crate) const fn can_write_dacl(&self) -> bool {
+        self.writable_dacl
+    }
+
+    /// The verified verbatim name of the opened object.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
     }
 
     /// The rights the named `trustees` receive from the object's own list; see
@@ -626,6 +716,7 @@ pub(crate) fn grant(path: &Path, sid: &str, entries: &[Entry]) -> io::Result<Str
 /// `path` is opened once and the entry is written through the handle, as
 /// `grant` does. The name the handle reports is returned, as `grant` returns
 /// it, for the matching `revoke_this_only` call.
+#[cfg(test)]
 pub(crate) fn grant_this_only(path: &Path, sid: &str, access: u32) -> io::Result<String> {
     open(path)?.grant_this_only(sid, access)
 }
@@ -1242,5 +1333,25 @@ mod tests {
         grant(&inner, marker, &entries).expect("the real path is granted");
         let name = resolve(&inner).expect("resolves");
         assert!(names_trustee(&name, marker).expect("the DACL reads"));
+    }
+
+    #[test]
+    fn bypass_traverse_privilege_and_writable_dacl_flag_report_host_state() {
+        assert!(
+            caller_bypasses_traverse_checking(),
+            "standard Windows tokens carry SeChangeNotifyPrivilege enabled"
+        );
+        let dir = crate::platform::unresolved::resolved_tempdir();
+        let owned = open(dir.path()).expect("owned tempdir opens");
+        assert!(
+            owned.can_write_dacl(),
+            "caller holds WRITE_DAC on own tempdir"
+        );
+        let readonly =
+            open_unredirected(dir.path(), READ_CONTROL.0).expect("READ_CONTROL open succeeds");
+        assert!(
+            !readonly.can_write_dacl(),
+            "handle opened with READ_CONTROL alone must report !can_write_dacl"
+        );
     }
 }

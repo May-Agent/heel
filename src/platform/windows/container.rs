@@ -462,6 +462,13 @@ impl Container {
                 );
                 continue;
             }
+            if !opened.can_write_dacl() && acl::caller_bypasses_traverse_checking() {
+                tracing::debug!(
+                    path = %ancestor.display(),
+                    "ancestor DACL is not writable; relying on SeChangeNotifyPrivilege for traverse"
+                );
+                continue;
+            }
             let name = opened
                 .grant_this_only(self.grantee().as_string(), TRAVERSE)
                 .map_err(|source| {
@@ -690,16 +697,23 @@ pub(super) fn persistent_path_rights(path: &Path, access: Access) -> u32 {
     }
 }
 
-/// Whether the package and ALL APPLICATION PACKAGES can traverse an ancestor.
-pub(super) fn persistent_ancestor_is_open(profile: &Profile, path: &Path) -> io::Result<bool> {
+/// Whether the package and ALL APPLICATION PACKAGES can traverse an opened
+/// ancestor.
+pub(super) fn opened_ancestor_is_open(profile: &Profile, opened: &acl::Opened) -> io::Result<bool> {
     let trustees = [profile.sid().as_string(), ALL_APPLICATION_PACKAGES];
-    let held = acl::effective_rights(path, &trustees)?;
+    let held = opened.rights(&trustees)?;
     Ok(held & TRAVERSE == TRAVERSE)
 }
 
-/// Add package traverse to one ancestor without propagating it to its tree.
-pub(super) fn grant_persistent_ancestor(profile: &Profile, path: &Path) -> io::Result<()> {
-    acl::grant_this_only(path, profile.sid().as_string(), TRAVERSE).map(|_| ())
+/// Add package traverse to one opened ancestor without propagating it to its
+/// tree.
+pub(super) fn grant_opened_persistent_ancestor(
+    profile: &Profile,
+    opened: &acl::Opened,
+) -> io::Result<()> {
+    opened
+        .grant_this_only(profile.sid().as_string(), TRAVERSE)
+        .map(|_| ())
 }
 
 impl Drop for Container {
