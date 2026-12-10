@@ -712,6 +712,7 @@ fn raw(handle: &OwnedHandle) -> HANDLE {
 /// not at all when a link or junction stands in the way (see
 /// [`open_unredirected`]). The name the handle reports is returned so the
 /// caller can hand the same name to `revoke` when the sandbox is dropped.
+#[cfg(test)]
 pub(crate) fn grant(path: &Path, sid: &str, entries: &[Entry]) -> io::Result<String> {
     open(path)?.grant(sid, entries)
 }
