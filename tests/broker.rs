@@ -1029,6 +1029,127 @@ async fn strict_mode_audit_records_ungranted_file_reads_with_and_without_denylis
     );
 }
 
+#[tokio::test]
+async fn creation_syscalls_return_eexist_on_existing_granted_target_and_audit_ungranted_writes() {
+    let probe = probe();
+    let (_guard, root) = home(&[".ssh/id_ed25519"]);
+    let work_dir = fixtures::tempdir();
+    let work_root = std::fs::canonicalize(work_dir.path()).unwrap();
+    let granted_out_dir = work_root.join("parent/out");
+    let readonly_dir = work_root.join("readonly");
+    let readonly_file = readonly_dir.join("file.txt");
+    let ungranted_existing_dir = work_root.join("ungranted-existing");
+    let ungranted_missing_dir = work_root.join("parent/missing-sibling");
+    std::fs::create_dir_all(&granted_out_dir).unwrap();
+    std::fs::create_dir_all(&readonly_dir).unwrap();
+    std::fs::write(&readonly_file, "keep").unwrap();
+    std::fs::create_dir_all(&ungranted_existing_dir).unwrap();
+
+    let source_in_out = granted_out_dir.join("src.txt");
+    std::fs::write(&source_in_out, "data").unwrap();
+    let probe_dir = std::fs::canonicalize(probe.binary.parent().unwrap()).unwrap();
+
+    let builder = SandboxConfigBuilder::<DenyAll>::default()
+        .filesystem_strict(true)
+        .audit_file_read_denials(true)
+        .read_denylist(ReadDenylist::credentials().home(&root))
+        .writable(heel::ResolvedPath::new(&granted_out_dir).unwrap())
+        .readable(heel::ResolvedPath::new(&readonly_dir).unwrap())
+        .executable(heel::ResolvedPath::new(&probe_dir).unwrap());
+    let sandbox = start(builder).await;
+    let recorder = sandbox.record_denials().await.unwrap();
+
+    // Existing granted directory under an unwritable parent: creation syscalls
+    // match native Linux VFS by returning EEXIST without recording a denial.
+    let out_str = granted_out_dir.to_str().unwrap();
+    let ro_dir_str = readonly_dir.to_str().unwrap();
+    let src_str = source_in_out.to_str().unwrap();
+    for (what, args) in [
+        ("mkdir on granted writable dir", vec!["mkdir", out_str]),
+        ("mknod on granted writable dir", vec!["mknod-file", out_str]),
+        (
+            "symlink on granted writable dir",
+            vec!["symlink", "/tmp", out_str],
+        ),
+        (
+            "link on granted writable dir",
+            vec!["link", src_str, out_str],
+        ),
+        ("mkdir on granted readable dir", vec!["mkdir", ro_dir_str]),
+    ] {
+        assert_errno(&ask(&sandbox, &probe, &args).await, EEXIST, what);
+    }
+
+    // Creating inside the granted writable directory still succeeds.
+    let nested_dir = granted_out_dir.join("nested");
+    assert_eq!(
+        ask(&sandbox, &probe, &["mkdir", nested_dir.to_str().unwrap()]).await,
+        "ok",
+        "mkdir inside granted writable dir must succeed"
+    );
+
+    let denials = recorder.finish().await.unwrap();
+    assert!(
+        denials.is_empty(),
+        "EEXIST on existing granted targets must record no denials: {denials:#?}"
+    );
+
+    // Ungranted or missing targets return EACCES (no existence oracle on
+    // ungranted existing paths) and are recorded in strict audit mode.
+    let recorder = sandbox.record_denials().await.unwrap();
+    let ro_file_str = readonly_file.to_str().unwrap();
+    let ungranted_existing_str = ungranted_existing_dir.to_str().unwrap();
+    let ungranted_missing_str = ungranted_missing_dir.to_str().unwrap();
+
+    assert_errno(
+        &ask(&sandbox, &probe, &["mkdir", ungranted_existing_str]).await,
+        EACCES,
+        "mkdir on ungranted existing dir must not leak EEXIST",
+    );
+    assert_errno(
+        &ask(&sandbox, &probe, &["mkdir", ungranted_missing_str]).await,
+        EACCES,
+        "mkdir on missing path under unwritable parent",
+    );
+    assert_errno(
+        &ask(&sandbox, &probe, &["write", ro_file_str]).await,
+        EACCES,
+        "write on read-only granted file",
+    );
+    assert_errno(
+        &ask(&sandbox, &probe, &["truncate", ro_file_str]).await,
+        EACCES,
+        "truncate on read-only granted file",
+    );
+    assert_errno(
+        &ask(&sandbox, &probe, &["unlink", ro_file_str]).await,
+        EACCES,
+        "unlink in read-only granted dir",
+    );
+    assert_errno(
+        &ask(&sandbox, &probe, &["chmod", ro_file_str]).await,
+        EACCES,
+        "chmod on read-only granted file",
+    );
+
+    let denials = recorder.finish().await.unwrap();
+    for (op, path) in [
+        ("file-write-create", &ungranted_existing_dir),
+        ("file-write-create", &ungranted_missing_dir),
+        ("file-write-data", &readonly_file),
+        ("file-write-unlink", &readonly_file),
+        ("file-write-mode", &readonly_file),
+    ] {
+        assert!(
+            denials
+                .iter()
+                .any(|d| d.operation == op && d.target == path.display().to_string()),
+            "expected {op} denial for {}: {denials:#?}",
+            path.display()
+        );
+    }
+}
+
 // -- #107 -----------------------------------------------------------------
 
 #[cfg(target_arch = "x86_64")]
