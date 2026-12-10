@@ -33,10 +33,10 @@ use windows::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_FLAGS, ACE_HEADER, ACL, CONTAINER_INHERIT_ACE,
     DACL_SECURITY_INFORMATION, EqualSid, GENERIC_MAPPING, GetAce, GetSecurityDescriptorControl,
     GetTokenInformation, INHERIT_ONLY_ACE, INHERITED_ACE, InitializeSecurityDescriptor,
-    LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, MapGenericMask, OBJECT_INHERIT_ACE,
-    PSECURITY_DESCRIPTOR, PSID, SE_CHANGE_NOTIFY_NAME, SE_DACL_AUTO_INHERIT_REQ,
-    SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SE_PRIVILEGE_ENABLED, SECURITY_DESCRIPTOR,
-    SECURITY_DESCRIPTOR_CONTROL, SetFileSecurityW, SetKernelObjectSecurity,
+    LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, MapGenericMask, NO_PROPAGATE_INHERIT_ACE,
+    OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID, SE_CHANGE_NOTIFY_NAME,
+    SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SE_PRIVILEGE_ENABLED,
+    SECURITY_DESCRIPTOR, SECURITY_DESCRIPTOR_CONTROL, SetFileSecurityW, SetKernelObjectSecurity,
     SetSecurityDescriptorControl, SetSecurityDescriptorDacl, TOKEN_PRIVILEGES, TOKEN_QUERY,
     TokenPrivileges,
 };
@@ -645,6 +645,22 @@ impl Opened {
         rights_in(current, trustees, &self.name)
     }
 
+    /// The rights the named `trustees` receive on the object itself and across
+    /// its descendant directories and files.
+    pub(crate) fn tree_rights(&self, trustees: &[&str]) -> io::Result<TreeRights> {
+        let (_descriptor, current) =
+            read_dacl_handle(raw(&self.handle), SE_FILE_OBJECT, &self.name)?;
+        tree_rights_in(current, trustees, &self.name)
+    }
+
+    /// Whether an explicit allow or deny ACE on the object's own list names
+    /// `sid`.
+    pub(crate) fn names_trustee(&self, sid: &str) -> io::Result<bool> {
+        let (_descriptor, current) =
+            read_dacl_handle(raw(&self.handle), SE_FILE_OBJECT, &self.name)?;
+        names_trustee_in(current, sid, &self.name)
+    }
+
     /// Add `entries` for `sid` to the object's list, as [`grant`] does. The
     /// name the handle reports is returned, for the matching revoke.
     pub(crate) fn grant(&self, sid: &str, entries: &[Entry]) -> io::Result<String> {
@@ -696,6 +712,7 @@ fn raw(handle: &OwnedHandle) -> HANDLE {
 /// not at all when a link or junction stands in the way (see
 /// [`open_unredirected`]). The name the handle reports is returned so the
 /// caller can hand the same name to `revoke` when the sandbox is dropped.
+#[cfg(test)]
 pub(crate) fn grant(path: &Path, sid: &str, entries: &[Entry]) -> io::Result<String> {
     open(path)?.grant(sid, entries)
 }
@@ -768,13 +785,52 @@ pub(crate) fn effective_rights(path: &Path, trustees: &[&str]) -> io::Result<u32
     rights_in(current, trustees, &name)
 }
 
+/// Effective rights held by a set of trustees on an object and across its subtree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TreeRights {
+    /// Rights from ACEs that apply to the object itself.
+    pub(crate) this: u32,
+    /// Rights inherited by descendant directories throughout the tree.
+    pub(crate) child_dirs: u32,
+    /// Rights inherited by descendant files throughout the tree.
+    pub(crate) child_files: u32,
+}
+
+/// Accumulates allow/deny bits for one inheritance scope in ACE order.
+#[derive(Default)]
+struct ScopeMask {
+    granted: u32,
+    denied: u32,
+}
+
+impl ScopeMask {
+    /// Apply one matching ACE mask; earlier allow/deny decisions win per bit.
+    fn apply(&mut self, mask: u32, allowed: bool) {
+        if allowed {
+            self.granted |= mask & !self.denied;
+        } else {
+            self.denied |= mask & !self.granted;
+        }
+    }
+}
+
 /// The rights `trustees` receive from the list `current`, which belongs to the
 /// object `name` and is kept alive by the caller's descriptor.
 fn rights_in(current: *mut ACL, trustees: &[&str], name: &str) -> io::Result<u32> {
+    Ok(tree_rights_in(current, trustees, name)?.this)
+}
+
+/// The rights `trustees` receive on the object itself and across descendant
+/// directories and files from `current`.
+fn tree_rights_in(current: *mut ACL, trustees: &[&str], name: &str) -> io::Result<TreeRights> {
     // SetSecurityDescriptorDacl documents that a NULL DACL allows all access;
     // an absent list therefore cannot be treated like an empty, deny-all DACL.
     if current.is_null() {
-        return Ok(u32::MAX);
+        return Ok(TreeRights {
+            this: u32::MAX,
+            child_dirs: u32::MAX,
+            child_files: u32::MAX,
+        });
     }
 
     let trustee_sids = trustees
@@ -790,8 +846,9 @@ fn rights_in(current: *mut ACL, trustees: &[&str], name: &str) -> io::Result<u32
     // SAFETY: `current` is non-null and points into the descriptor returned
     // by `read_dacl`, which remains alive for this function.
     let ace_count = unsafe { (*current).AceCount };
-    let mut granted = 0u32;
-    let mut denied = 0u32;
+    let mut this = ScopeMask::default();
+    let mut child_dirs = ScopeMask::default();
+    let mut child_files = ScopeMask::default();
 
     for index in 0..u32::from(ace_count) {
         let mut raw_ace = std::ptr::null_mut();
@@ -803,9 +860,7 @@ fn rights_in(current: *mut ACL, trustees: &[&str], name: &str) -> io::Result<u32
 
         // SAFETY: `GetAce` returned a pointer to an ACE in the live DACL.
         let header = unsafe { &*raw_ace.cast::<ACE_HEADER>() };
-        if ACE_FLAGS(u32::from(header.AceFlags)).contains(INHERIT_ONLY_ACE) {
-            continue;
-        }
+        let flags = ACE_FLAGS(u32::from(header.AceFlags));
 
         let (mut mask, ace_sid, allowed) = if header.AceType == ACCESS_ALLOWED_ACE_TYPE as u8 {
             // SAFETY: this ACE type has the ACCESS_ALLOWED_ACE layout.
@@ -836,19 +891,36 @@ fn rights_in(current: *mut ACL, trustees: &[&str], name: &str) -> io::Result<u32
         // SAFETY: `mapping` is the file mapping and `mask` is a valid in/out
         // access mask for MapGenericMask.
         unsafe { MapGenericMask(&mut mask, &mapping) };
-        if allowed {
-            granted |= mask & !denied;
-        } else {
-            denied |= mask & !granted;
+        if !flags.contains(INHERIT_ONLY_ACE) {
+            this.apply(mask, allowed);
+        }
+        if flags.contains(CONTAINER_INHERIT_ACE)
+            && (!allowed || !flags.contains(NO_PROPAGATE_INHERIT_ACE))
+        {
+            child_dirs.apply(mask, allowed);
+        }
+        if flags.contains(OBJECT_INHERIT_ACE)
+            && (!allowed || !flags.contains(NO_PROPAGATE_INHERIT_ACE))
+        {
+            child_files.apply(mask, allowed);
         }
     }
 
-    Ok(granted)
+    Ok(TreeRights {
+        this: this.granted,
+        child_dirs: child_dirs.granted,
+        child_files: child_files.granted,
+    })
 }
 
 /// Whether an explicit allow or deny ACE in `name`'s DACL names `sid`.
 pub(crate) fn names_trustee(name: &str, sid: &str) -> io::Result<bool> {
     let (_descriptor, current) = read_dacl(name, SE_FILE_OBJECT)?;
+    names_trustee_in(current, sid, name)
+}
+
+/// Whether an explicit allow or deny ACE in `current` names `sid`.
+fn names_trustee_in(current: *mut ACL, sid: &str, name: &str) -> io::Result<bool> {
     if current.is_null() {
         return Ok(false);
     }

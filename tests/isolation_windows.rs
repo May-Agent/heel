@@ -165,6 +165,43 @@ async fn named_sandbox_reads_ordinary_and_persistent_grants() {
 }
 
 #[tokio::test]
+async fn named_sandbox_accepts_persistent_grant_on_already_open_system_directory() {
+    let system32 =
+        Path::new(&std::env::var_os("SystemRoot").expect("SystemRoot is set")).join("System32");
+    let mut identity = IdentityCleanup::new(
+        Identity::named(format!("t-{:016x}", rand::random::<u64>()))
+            .expect("the identity name is valid")
+            .persistent_grant(Grant::new(
+                fixtures::resolved(&system32),
+                Access::READ | Access::EXEC,
+            )),
+    );
+    let config = SandboxConfigBuilder::default()
+        .identity(identity.identity().clone())
+        .build();
+    let sandbox = Sandbox::with_config_and_executor(config, executor_core::tokio::TokioGlobal)
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "named sandbox with persistent grant on {} failed; its DACL is {}: {error}",
+                system32.display(),
+                acl_listing(&system32)
+            )
+        });
+
+    let hosts = system32.join(r"drivers\etc\hosts");
+    let output = read_inside(&sandbox, &hosts, "localhost").await;
+    assert!(
+        output.status.success(),
+        "a file in the already-open persistent directory is readable inside: {}",
+        stderr(&output)
+    );
+
+    drop(sandbox);
+    identity.remove();
+}
+
+#[tokio::test]
 async fn dropping_one_named_sandbox_preserves_the_other_ordinary_grant() {
     let directory = fixtures::tempdir();
     let file = directory.path().join("shared.txt");
