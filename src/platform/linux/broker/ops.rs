@@ -249,6 +249,66 @@ pub(crate) fn refuse(ctx: &Context, call: &Call<'_>, operation: Operation, targe
     EACCES
 }
 
+/// Answer a positive-allowlist write refusal: record it through [`refuse`] when
+/// strict-mode filesystem auditing is enabled, otherwise return bare `EACCES`.
+fn refuse_allowlist_write(
+    ctx: &Context,
+    call: &Call<'_>,
+    audit: bool,
+    operation: Operation,
+    target: &Path,
+) -> Errno {
+    if audit {
+        refuse(ctx, call, operation, target)
+    } else {
+        EACCES
+    }
+}
+
+/// Check whether creating `target` in `place.parent_path` is permitted.
+///
+/// Matches native Linux VFS (`filename_create` / `lookup_one_qstr_excl`): when
+/// the parent directory is not writable under the positive allowlist, an
+/// already-existing entry whose path is visible under the policy returns
+/// `EEXIST` instead of `EACCES` (for example `mkdir(OUT_DIR)` when `OUT_DIR` is
+/// granted writable but its parent is read-only). Ungranted or read-denied
+/// paths never reveal existence and return `EACCES` (recorded when strict
+/// auditing is enabled).
+fn check_create_parent_or_eexist(
+    ctx: &Context,
+    call: &Call<'_>,
+    place: &Place,
+    target: &Path,
+) -> Result<bool, Errno> {
+    let (parent_denied, target_visible, audit, is_anc) = {
+        let g = ctx.shared().guard();
+        if g.write_denied(target) {
+            return Err(refuse(ctx, call, Operation::WriteCreate, target));
+        }
+        let parent_denied = !g.can_modify_dir(&place.parent_path);
+        let target_visible = !g.read_denied(target) && (g.can_write(target) || g.can_read(target));
+        (
+            parent_denied,
+            target_visible,
+            g.audit_strict_reads(),
+            g.is_ancestor(&place.parent_path),
+        )
+    };
+    if parent_denied {
+        if target_visible && place.stat().is_ok() {
+            return Err(Errno(libc::EEXIST));
+        }
+        return Err(refuse_allowlist_write(
+            ctx,
+            call,
+            audit,
+            Operation::WriteCreate,
+            target,
+        ));
+    }
+    Ok(is_anc)
+}
+
 /// Read the path in argument `index`.
 fn path_argument(call: &Call<'_>, index: usize) -> Result<PathBytes, Errno> {
     Ok(call.caller.read_path(call.address(index))?)
@@ -621,7 +681,13 @@ fn open_write(
                     return Ok(Reply::Continue);
                 }
                 if !g.can_write(&target) {
-                    return Err(EACCES);
+                    return Err(refuse_allowlist_write(
+                        ctx,
+                        call,
+                        g.audit_strict_reads(),
+                        operation,
+                        &target,
+                    ));
                 }
             }
             if is(&stat, FileType::Fifo) && flags & libc::O_NONBLOCK as u32 == 0 {
@@ -633,8 +699,15 @@ fn open_write(
             if !creating {
                 return Err(Errno(libc::ENOENT));
             }
-            if !shared.guard().can_modify_dir(&place.parent_path) {
-                return Err(EACCES);
+            let g = shared.guard();
+            if !g.can_modify_dir(&place.parent_path) {
+                return Err(refuse_allowlist_write(
+                    ctx,
+                    call,
+                    g.audit_strict_reads(),
+                    Operation::WriteCreate,
+                    &target,
+                ));
             }
             false
         }
@@ -728,7 +801,13 @@ fn open_tmpfile(
             ));
         }
         if !g.can_modify_dir(&place.parent_path) {
-            return Err(EACCES);
+            return Err(refuse_allowlist_write(
+                ctx,
+                call,
+                g.audit_strict_reads(),
+                Operation::WriteCreate,
+                &place.parent_path,
+            ));
         }
     }
     apply_umask(call.caller)?;
@@ -908,16 +987,7 @@ pub(crate) fn casefold_check(
 fn mkdir(ctx: &Context, call: &Call<'_>, dirfd: i32, path: usize, mode: usize) -> Out {
     let place = place_of(call, dirfd, path, ResolveFlags::empty())?;
     let target = place.target();
-    let is_anc = {
-        let g = ctx.shared().guard();
-        if g.write_denied(&target) {
-            return Err(refuse(ctx, call, Operation::WriteCreate, &target));
-        }
-        if !g.can_modify_dir(&place.parent_path) {
-            return Err(EACCES);
-        }
-        g.is_ancestor(&place.parent_path)
-    };
+    let is_anc = check_create_parent_or_eexist(ctx, call, &place, &target)?;
     let mode = call.word(mode);
     if is_anc && let Some((held, stat)) = pooled(ctx, &place, Kind::Directory)? {
         settle(ctx, call, &place, &held, mode, true)?;
@@ -942,16 +1012,7 @@ fn mknod(
 ) -> Out {
     let place = place_of(call, dirfd, path, ResolveFlags::empty())?;
     let target = place.target();
-    let is_anc = {
-        let g = ctx.shared().guard();
-        if g.write_denied(&target) {
-            return Err(refuse(ctx, call, Operation::WriteCreate, &target));
-        }
-        if !g.can_modify_dir(&place.parent_path) {
-            return Err(EACCES);
-        }
-        g.is_ancestor(&place.parent_path)
-    };
+    let is_anc = check_create_parent_or_eexist(ctx, call, &place, &target)?;
     let mode = call.word(mode);
     let kind = match mode & libc::S_IFMT {
         0 => FileType::RegularFile,
@@ -983,15 +1044,7 @@ fn symlink(ctx: &Context, call: &Call<'_>, target: usize, dirfd: i32, path: usiz
     let contents = path_argument(call, target)?;
     let place = place_of(call, dirfd, path, ResolveFlags::empty())?;
     let name = place.target();
-    {
-        let g = ctx.shared().guard();
-        if g.write_denied(&name) {
-            return Err(refuse(ctx, call, Operation::WriteCreate, &name));
-        }
-        if !g.can_modify_dir(&place.parent_path) {
-            return Err(EACCES);
-        }
-    }
+    let _ = check_create_parent_or_eexist(ctx, call, &place, &name)?;
     rustix::fs::symlinkat(&*contents, &place.parent, place.kernel_name())?;
     if let Ok(stat) = place.stat() {
         casefold_check(ctx, call, &place, &stat)?;
@@ -1000,18 +1053,9 @@ fn symlink(ctx: &Context, call: &Call<'_>, target: usize, dirfd: i32, path: usiz
 }
 
 fn link(ctx: &Context, call: &Call<'_>, old: (i32, usize), new: (i32, usize), flags: u32) -> Out {
-    let shared = ctx.shared();
     let destination = place_of(call, new.0, new.1, ResolveFlags::empty())?;
     let name = destination.target();
-    {
-        let g = shared.guard();
-        if g.write_denied(&name) {
-            return Err(refuse(ctx, call, Operation::WriteCreate, &name));
-        }
-        if !g.can_modify_dir(&destination.parent_path) {
-            return Err(EACCES);
-        }
-    }
+    let _ = check_create_parent_or_eexist(ctx, call, &destination, &name)?;
 
     let old_path = path_argument(call, old.1)?;
     let linked = if old_path.is_empty() && flags & AT_EMPTY_PATH != 0 {
@@ -1102,8 +1146,23 @@ fn rename(ctx: &Context, call: &Call<'_>, old: (i32, usize), new: (i32, usize), 
         if g.removal_denied(&to) {
             return Err(refuse(ctx, call, Operation::WriteCreate, &to));
         }
-        if !g.can_modify_dir(&source.parent_path) || !g.can_modify_dir(&destination.parent_path) {
-            return Err(EACCES);
+        if !g.can_modify_dir(&source.parent_path) {
+            return Err(refuse_allowlist_write(
+                ctx,
+                call,
+                g.audit_strict_reads(),
+                Operation::WriteUnlink,
+                &from,
+            ));
+        }
+        if !g.can_modify_dir(&destination.parent_path) {
+            return Err(refuse_allowlist_write(
+                ctx,
+                call,
+                g.audit_strict_reads(),
+                Operation::WriteCreate,
+                &to,
+            ));
         }
         g.is_ancestor(&destination.parent_path)
             && source.parent_path != destination.parent_path
@@ -1137,7 +1196,13 @@ fn unlink(ctx: &Context, call: &Call<'_>, dirfd: i32, path: usize, flags: u32) -
             return Err(refuse(ctx, call, Operation::WriteUnlink, &target));
         }
         if !g.can_modify_dir(&place.parent_path) {
-            return Err(EACCES);
+            return Err(refuse_allowlist_write(
+                ctx,
+                call,
+                g.audit_strict_reads(),
+                Operation::WriteUnlink,
+                &target,
+            ));
         }
     }
     let at = if flags & AT_REMOVEDIR != 0 {
@@ -1167,8 +1232,17 @@ fn truncate(ctx: &Context, call: &Call<'_>) -> Out {
     {
         return Err(refuse(ctx, call, Operation::WriteData, &target));
     }
-    if !shared.guard().can_write(&target) {
-        return Err(EACCES);
+    {
+        let g = shared.guard();
+        if !g.can_write(&target) {
+            return Err(refuse_allowlist_write(
+                ctx,
+                call,
+                g.audit_strict_reads(),
+                Operation::WriteData,
+                &target,
+            ));
+        }
     }
     let length = u64::try_from(call.args[1] as i64).map_err(|_| Errno(libc::EINVAL))?;
     let fd = rustix::fs::openat(
@@ -1294,7 +1368,13 @@ fn hold_subject(
             return Err(refuse(ctx, call, operation, &path));
         }
         if !guard.can_write(&path) {
-            return Err(EACCES);
+            return Err(refuse_allowlist_write(
+                ctx,
+                call,
+                guard.audit_strict_reads(),
+                operation,
+                &path,
+            ));
         }
     }
     Ok(Held { fd, stat, place })
