@@ -410,15 +410,13 @@ impl Container {
         let opened = acl::open(path)
             .map_err(|source| acl_error(path, source, "cannot open the path to the container"))?;
         let entries = access_tree(access);
-        // The entry that applies to `path` itself is what the access check
-        // asks about: a container already holding it needs nothing written.
         let directory = opened.is_directory();
         let desired = if directory {
             entries[0].access
         } else {
             entries[1].access
         };
-        if self.holds(path, &opened, desired, &[])? {
+        if self.holds_tree(path, &opened, access)? {
             tracing::debug!(
                 path = %path.display(),
                 "path already grants the container its access"
@@ -548,6 +546,16 @@ impl Container {
         Ok(held & desired == desired)
     }
 
+    /// Whether the container already holds every right `access` requires on
+    /// `opened` (for directories, including inheritable rights for descendant
+    /// directories and files).
+    fn holds_tree(&self, path: &Path, opened: &acl::Opened, access: Access) -> Result<bool> {
+        let held = opened
+            .tree_rights(&self.trustees(&[]))
+            .map_err(|source| acl_error(path, source, "cannot read what the container holds"))?;
+        Ok(tree_rights_satisfy(held, opened.is_directory(), access))
+    }
+
     /// The SIDs an AppContainer access check can match for this container.
     fn trustees<'a>(&'a self, capabilities: &'a [Sid]) -> Vec<&'a str> {
         let mut trustees = vec![self.sid().as_string(), ALL_APPLICATION_PACKAGES];
@@ -668,14 +676,36 @@ fn acl_error(path: &Path, source: io::Error, context: &str) -> Error {
     }
 }
 
-/// Grant a persistent path to the package SID and return its resolved name.
-pub(super) fn grant_persistent_path(
+/// Whether `rights` covers every right `access` requires on a file or across a
+/// directory tree.
+pub(super) fn tree_rights_satisfy(
+    rights: acl::TreeRights,
+    is_directory: bool,
+    access: Access,
+) -> bool {
+    let entries = access_tree(access);
+    if is_directory {
+        let dir_desired = entries[0].access;
+        let file_desired = entries[1].access;
+        rights.this & dir_desired == dir_desired
+            && rights.child_dirs & dir_desired == dir_desired
+            && rights.child_files & file_desired == file_desired
+    } else {
+        let file_desired = entries[1].access;
+        rights.this & file_desired == file_desired
+    }
+}
+
+/// Grant an already-opened persistent path to the package SID and return its
+/// resolved name.
+pub(super) fn grant_opened_persistent_path(
     profile: &Profile,
     path: &Path,
+    opened: &acl::Opened,
     access: Access,
 ) -> Result<String> {
     let entries = access_tree(access);
-    let entries = if path.is_dir() {
+    let entries = if opened.is_directory() {
         entries.to_vec()
     } else {
         vec![Entry {
@@ -683,11 +713,39 @@ pub(super) fn grant_persistent_path(
             applies_to: Scope::ThisOnly,
         }]
     };
-    acl::grant(path, profile.sid().as_string(), &entries)
+    opened
+        .grant(profile.sid().as_string(), &entries)
         .map_err(|source| acl_error(path, source, "cannot grant the persistent path"))
 }
 
+/// Whether `ALL APPLICATION PACKAGES` already grants `access` on `opened`
+/// without any deny ACE for the package SID overriding it.
+pub(super) fn opened_persistent_path_is_open_to_all_packages(
+    profile: &Profile,
+    opened: &acl::Opened,
+    access: Access,
+) -> io::Result<bool> {
+    let directory = opened.is_directory();
+    let all_packages = opened.tree_rights(&[ALL_APPLICATION_PACKAGES])?;
+    if !tree_rights_satisfy(all_packages, directory, access) {
+        return Ok(false);
+    }
+    let combined = opened.tree_rights(&[profile.sid().as_string(), ALL_APPLICATION_PACKAGES])?;
+    Ok(tree_rights_satisfy(combined, directory, access))
+}
+
+/// Whether the package SID holds `access` on `opened`.
+pub(super) fn opened_persistent_path_holds_package(
+    profile: &Profile,
+    opened: &acl::Opened,
+    access: Access,
+) -> io::Result<bool> {
+    let held = opened.tree_rights(&[profile.sid().as_string()])?;
+    Ok(tree_rights_satisfy(held, opened.is_directory(), access))
+}
+
 /// The ACL mask a persistent grant needs on its root.
+#[cfg(test)]
 pub(super) fn persistent_path_rights(path: &Path, access: Access) -> u32 {
     let entries = access_tree(access);
     if path.is_dir() {
@@ -1721,5 +1779,249 @@ mod tests {
             "the propagation followed the junction into its target: {}",
             dacl(&target)
         );
+    }
+
+    #[test]
+    fn tree_rights_satisfy_checks_directory_and_file_scopes() {
+        let rx = READ | EXECUTE;
+        let full = acl::TreeRights {
+            this: rx,
+            child_dirs: rx,
+            child_files: rx,
+        };
+        assert!(tree_rights_satisfy(full, true, Access::READ));
+        assert!(tree_rights_satisfy(full, true, Access::READ | Access::EXEC));
+        assert!(!tree_rights_satisfy(full, true, Access::WRITE));
+
+        let files_read_only = acl::TreeRights {
+            this: rx,
+            child_dirs: rx,
+            child_files: READ,
+        };
+        assert!(tree_rights_satisfy(files_read_only, true, Access::READ));
+        assert!(!tree_rights_satisfy(
+            files_read_only,
+            true,
+            Access::READ | Access::EXEC
+        ));
+
+        let root_only = acl::TreeRights {
+            this: rx,
+            child_dirs: 0,
+            child_files: 0,
+        };
+        assert!(!tree_rights_satisfy(root_only, true, Access::READ));
+        assert!(tree_rights_satisfy(root_only, false, Access::READ));
+        assert!(tree_rights_satisfy(
+            root_only,
+            false,
+            Access::READ | Access::EXEC
+        ));
+        assert!(!tree_rights_satisfy(root_only, false, Access::WRITE));
+
+        let file_read_only = acl::TreeRights {
+            this: READ,
+            child_dirs: 0,
+            child_files: 0,
+        };
+        assert!(tree_rights_satisfy(file_read_only, false, Access::READ));
+        assert!(!tree_rights_satisfy(
+            file_read_only,
+            false,
+            Access::READ | Access::EXEC
+        ));
+    }
+
+    #[test]
+    fn persistent_grant_on_already_open_system_directory_skips_acl_write_and_record() {
+        let system32 =
+            Path::new(&std::env::var_os("SystemRoot").expect("SystemRoot is set")).join("System32");
+        let mut identity = test_identity([crate::grant::Grant::new(
+            crate::platform::unresolved::resolved(&system32),
+            Access::READ | Access::EXEC,
+        )]);
+
+        let (container, outcomes) = Container::named(identity.identity(), NamedProfile::Proxied)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "persistent read/execute grant on {} failed; its DACL is {}: {error}",
+                    system32.display(),
+                    dacl(&system32)
+                )
+            });
+        assert_eq!(
+            outcomes,
+            [super::super::identity::Persisted::AlreadyComplete]
+        );
+        let package = container.sid().as_string().to_owned();
+        assert!(
+            read_record(&container).grants.is_empty(),
+            "an already-open system directory must not be recorded in persistent grants"
+        );
+        assert!(
+            !dacl(&system32).contains(&package),
+            "an already-open system directory must not receive a package ACE"
+        );
+        drop(container);
+        identity.remove();
+    }
+
+    #[test]
+    fn persistent_grant_respects_all_application_packages_inheritance_and_access_level() {
+        // (a) Inherited RX on ALL APPLICATION PACKAGES satisfies READ and
+        // READ | EXEC without writing, but WRITE still writes a package ACE.
+        let dir = crate::platform::unresolved::resolved_tempdir();
+        acl::set_dacl_sddl(dir.path(), "D:P(A;OICI;FRFX;;;AC)(A;OICI;FA;;;BA)")
+            .expect("the protected DACL is set");
+        let mut read_exec = test_identity([crate::grant::Grant::new(
+            crate::platform::unresolved::resolved(dir.path()),
+            Access::READ | Access::EXEC,
+        )]);
+        let (container, outcomes) = Container::named(read_exec.identity(), NamedProfile::Proxied)
+            .expect("read/execute persistent grant skips ACL write");
+        assert_eq!(
+            outcomes,
+            [super::super::identity::Persisted::AlreadyComplete]
+        );
+        let package = container.sid().as_string().to_owned();
+        assert!(read_record(&container).grants.is_empty());
+        assert!(
+            !dacl(dir.path()).contains(&package),
+            "ALL APPLICATION PACKAGES already grants RX: {}",
+            dacl(dir.path())
+        );
+        drop(container);
+        read_exec.remove();
+
+        let mut writable = test_identity([crate::grant::Grant::new(
+            crate::platform::unresolved::resolved(dir.path()),
+            Access::WRITE,
+        )]);
+        let (container, outcomes) = Container::named(writable.identity(), NamedProfile::Proxied)
+            .expect("write persistent grant writes ACL");
+        assert_eq!(outcomes, [super::super::identity::Persisted::Written]);
+        let package = container.sid().as_string().to_owned();
+        assert_eq!(read_record(&container).grants.len(), 1);
+        assert!(
+            dacl(dir.path()).contains(&package),
+            "WRITE must add a package ACE: {}",
+            dacl(dir.path())
+        );
+        drop(container);
+        writable.remove();
+
+        // (b) Dirs RX + files R (no X): READ skips, READ | EXEC writes.
+        let no_file_exec = crate::platform::unresolved::resolved_tempdir();
+        acl::set_dacl_sddl(
+            no_file_exec.path(),
+            "D:P(A;CI;FRFX;;;AC)(A;OIIO;FR;;;AC)(A;OICI;FA;;;BA)",
+        )
+        .expect("the split-inheritance DACL is set");
+        let mut read_only = test_identity([crate::grant::Grant::new(
+            crate::platform::unresolved::resolved(no_file_exec.path()),
+            Access::READ,
+        )]);
+        let (container, outcomes) = Container::named(read_only.identity(), NamedProfile::Proxied)
+            .expect("read persistent grant skips when files inherit read");
+        assert_eq!(
+            outcomes,
+            [super::super::identity::Persisted::AlreadyComplete]
+        );
+        assert!(read_record(&container).grants.is_empty());
+        drop(container);
+        read_only.remove();
+
+        let mut need_exec = test_identity([crate::grant::Grant::new(
+            crate::platform::unresolved::resolved(no_file_exec.path()),
+            Access::READ | Access::EXEC,
+        )]);
+        let (container, outcomes) = Container::named(need_exec.identity(), NamedProfile::Proxied)
+            .expect("exec persistent grant writes when files lack execute");
+        assert_eq!(outcomes, [super::super::identity::Persisted::Written]);
+        assert_eq!(read_record(&container).grants.len(), 1);
+        drop(container);
+        need_exec.remove();
+
+        // (c) Non-inheritable RX on the root alone does not cover children.
+        let root_only = crate::platform::unresolved::resolved_tempdir();
+        acl::set_dacl_sddl(root_only.path(), "D:P(A;;FRFX;;;AC)(A;OICI;FA;;;BA)")
+            .expect("the non-inheritable DACL is set");
+        let mut need_tree = test_identity([crate::grant::Grant::new(
+            crate::platform::unresolved::resolved(root_only.path()),
+            Access::READ,
+        )]);
+        let (container, outcomes) = Container::named(need_tree.identity(), NamedProfile::Proxied)
+            .expect("non-inheritable root ACE still writes package grant");
+        assert_eq!(outcomes, [super::super::identity::Persisted::Written]);
+        assert_eq!(read_record(&container).grants.len(), 1);
+        drop(container);
+        need_tree.remove();
+    }
+
+    #[test]
+    fn stale_incomplete_record_for_all_application_packages_path_is_cleaned_without_acl_write() {
+        let system32 =
+            Path::new(&std::env::var_os("SystemRoot").expect("SystemRoot is set")).join("System32");
+        let name = format!("t-{:016x}", rand::random::<u64>());
+        let empty = crate::identity::Identity::named(name.clone()).expect("valid identity name");
+        let with_system32 = crate::identity::Identity::named(name)
+            .expect("valid identity name")
+            .persistent_grant(crate::grant::Grant::new(
+                crate::platform::unresolved::resolved(&system32),
+                Access::READ | Access::EXEC,
+            ));
+        let mut cleanup = IdentityCleanup::new(with_system32);
+
+        let (container, _) =
+            Container::named(&empty, NamedProfile::Proxied).expect("profile opens");
+        let record_path = container
+            .profile_folder()
+            .join(super::super::identity::RECORD_NAME);
+        let stale = super::super::identity::Record {
+            grants: vec![super::super::identity::RecordedGrant {
+                path: acl::resolve(&system32).expect("System32 resolves"),
+                access: Access::READ | Access::EXEC,
+                complete: false,
+            }],
+            ancestors: Vec::new(),
+        };
+        super::super::identity::write_records(&record_path, &stale)
+            .expect("stale record is written");
+        drop(container);
+
+        let (container, outcomes) = Container::named(cleanup.identity(), NamedProfile::Proxied)
+            .expect("reconciling a stale record on an open system directory succeeds");
+        assert_eq!(
+            outcomes,
+            [super::super::identity::Persisted::AlreadyComplete]
+        );
+        assert!(
+            read_record(&container).grants.is_empty(),
+            "stale incomplete entry with no package ACE must be removed from the record"
+        );
+        drop(container);
+        cleanup.remove();
+    }
+
+    #[test]
+    fn leading_package_deny_overrides_all_application_packages_for_persistent_grant() {
+        let dir = crate::platform::unresolved::resolved_tempdir();
+        let mut identity = test_identity(std::iter::empty::<crate::grant::Grant>());
+        let profile_name = identity.identity().profile_name(NamedProfile::Proxied);
+        let profile = Profile::open_named(&profile_name).expect("named profile opens");
+        let package = profile.sid().as_string();
+        acl::set_dacl_sddl(
+            dir.path(),
+            &format!("D:P(D;OICI;FR;;;{package})(A;OICI;FA;;;AC)(A;OICI;FA;;;BA)"),
+        )
+        .expect("the deny-overriding DACL is set");
+
+        let opened = acl::open(dir.path()).expect("directory opens");
+        assert!(
+            !opened_persistent_path_is_open_to_all_packages(&profile, &opened, Access::READ)
+                .expect("tree rights read"),
+            "a leading package deny ACE must keep ALL APPLICATION PACKAGES from skipping the grant"
+        );
+        identity.remove();
     }
 }

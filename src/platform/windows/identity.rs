@@ -7,12 +7,16 @@
 //! `SetNamedSecurityInfoW` returns. A record therefore may over-list after a
 //! crash, but cannot leave an ACL write untracked.
 //!
-//! A grant is already complete only when its record entry is complete, its
-//! access exactly matches the declaration, and the package SID has the
-//! desired rights on the root's own DACL. Otherwise tree propagation is
-//! applied again in case a previous propagation stopped short. The ACL mutex
-//! covers reconciliation, ACL changes, and record updates, so a concurrent
-//! sandbox waits and then observes the reconciled record.
+//! A grant whose path is already open to `ALL APPLICATION PACKAGES` for the
+//! declared access (with no overriding deny for the package SID) needs no ACL
+//! write and is not recorded; any stale record entry whose path carries no
+//! explicit package-SID ACE is removed without modifying the DACL. Otherwise a
+//! grant is already complete only when its record entry is complete, its
+//! access exactly matches the declaration, and the package SID holds the
+//! desired rights on the root's own DACL. When not complete, tree propagation
+//! is applied again in case a previous propagation stopped short. The ACL
+//! mutex covers reconciliation, ACL changes, and record updates, so a
+//! concurrent sandbox waits and then observes the reconciled record.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -40,7 +44,8 @@ const RECORD_TEMP_NAME: &str = "heel-persistent-grants.tmp";
 pub(crate) enum Persisted {
     /// The grant tree was written and its completed state was recorded.
     Written,
-    /// The matching record and desired rights on the root's DACL were present.
+    /// Either `ALL APPLICATION PACKAGES` already granted the declared access,
+    /// or the matching record and desired package-SID rights were present.
     AlreadyComplete,
 }
 
@@ -208,42 +213,59 @@ pub(crate) fn ensure_persistent_grants(
             )?;
         }
 
-        let desired = container::persistent_path_rights(path, grant.access);
-        let held = acl::effective_rights(path, &[package])
-            .map_err(Win32Failure::io_at("check persistent grant", path))?;
+        let opened =
+            acl::open(path).map_err(Win32Failure::grant_at("open persistent grant", path))?;
         let existing = record
             .grants
             .iter()
             .position(|entry| entry.path == grant.path);
-        let complete = existing.is_some_and(|index| {
-            let recorded = &record.grants[index];
-            recorded.complete && recorded.access == grant.access && held & desired == desired
-        });
 
-        if complete {
+        if container::opened_persistent_path_is_open_to_all_packages(profile, &opened, grant.access)
+            .map_err(Win32Failure::io_at("check persistent grant", path))?
+        {
+            if let Some(index) = existing
+                && !opened
+                    .names_trustee(package)
+                    .map_err(Win32Failure::io_at("check persistent grant", path))?
+            {
+                record.grants.remove(index);
+                write_records(&record_path, &record)?;
+            }
             outcomes.push(Persisted::AlreadyComplete);
         } else {
-            let index = match existing {
-                Some(index) => {
-                    record.grants[index].access = grant.access;
-                    record.grants[index].complete = false;
-                    index
-                }
-                None => {
-                    record.grants.push(RecordedGrant {
-                        path: grant.path.clone(),
-                        access: grant.access,
-                        complete: false,
-                    });
-                    record.grants.len() - 1
-                }
-            };
-            write_records(&record_path, &record)?;
-            container::grant_persistent_path(profile, path, grant.access)
-                .map_err(Win32Failure::Internal)?;
-            record.grants[index].complete = true;
-            write_records(&record_path, &record)?;
-            outcomes.push(Persisted::Written);
+            let held_by_package =
+                container::opened_persistent_path_holds_package(profile, &opened, grant.access)
+                    .map_err(Win32Failure::io_at("check persistent grant", path))?;
+            let complete = existing.is_some_and(|index| {
+                let recorded = &record.grants[index];
+                recorded.complete && recorded.access == grant.access && held_by_package
+            });
+
+            if complete {
+                outcomes.push(Persisted::AlreadyComplete);
+            } else {
+                let index = match existing {
+                    Some(index) => {
+                        record.grants[index].access = grant.access;
+                        record.grants[index].complete = false;
+                        index
+                    }
+                    None => {
+                        record.grants.push(RecordedGrant {
+                            path: grant.path.clone(),
+                            access: grant.access,
+                            complete: false,
+                        });
+                        record.grants.len() - 1
+                    }
+                };
+                write_records(&record_path, &record)?;
+                container::grant_opened_persistent_path(profile, path, &opened, grant.access)
+                    .map_err(Win32Failure::Internal)?;
+                record.grants[index].complete = true;
+                write_records(&record_path, &record)?;
+                outcomes.push(Persisted::Written);
+            }
         }
 
         tracing::debug!(
@@ -347,7 +369,7 @@ pub(super) fn read_records(path: &Path) -> Result<Record, Win32Failure> {
 }
 
 /// Write the JSON record to a temporary file and rename it over the current one.
-fn write_records(path: &Path, record: &Record) -> Result<(), Win32Failure> {
+pub(super) fn write_records(path: &Path, record: &Record) -> Result<(), Win32Failure> {
     let temporary = path.with_file_name(RECORD_TEMP_NAME);
     let contents = serde_json::to_vec_pretty(record).map_err(|source| {
         Win32Failure::io_at("serialize persistent grant record", path)(io::Error::other(source))
