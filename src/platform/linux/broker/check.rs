@@ -60,6 +60,9 @@ pub(crate) struct Guard {
     /// denylist refusals.
     readable_dirs: Vec<PathBuf>,
     readable_files: Vec<PathBuf>,
+    /// Ancestor directories on the way to any explicitly granted readable or
+    /// writable path (excluding internal broker inode pool dirs).
+    grant_ancestors: HashSet<PathBuf>,
     audit_strict_reads: bool,
     mounts: Vec<Mount>,
     reads_denied: bool,
@@ -227,16 +230,36 @@ impl Guard {
         let writable_files = expand(&raw_files, &mounts);
         let readable_dirs = expand(&raw_read_dirs, &mounts);
         let readable_files = expand(&raw_read_files, &mounts);
+        let ipc_socket = config.ipc_socket().map(Path::to_path_buf);
+        let mut grant_ancestors = HashSet::new();
+        for granted in writable_dirs
+            .iter()
+            .chain(&writable_files)
+            .chain(&readable_dirs)
+            .chain(&readable_files)
+            .chain(ipc_socket.iter())
+        {
+            if pool_dirs
+                .iter()
+                .any(|pool| path_starts_with_bytes(granted, pool))
+            {
+                continue;
+            }
+            for ancestor in granted.ancestors() {
+                grant_ancestors.insert(ancestor.to_path_buf());
+            }
+        }
 
         let mut guard = Self {
             ancestors,
             pool_dirs,
-            ipc_socket: config.ipc_socket().map(Path::to_path_buf),
+            ipc_socket,
             writable_file_system: config.writable_file_system(),
             writable_dirs,
             writable_files,
             readable_dirs,
             readable_files,
+            grant_ancestors,
             audit_strict_reads: config.filesystem_strict() && config.audit_file_read_denials(),
             mounts: Vec::new(),
             ..Self::default()
@@ -312,6 +335,12 @@ impl Guard {
                 .any(|dir| path_starts_with_bytes(path, dir))
             || self.readable_files.iter().any(|file| file == path)
             || self.ipc_socket.as_deref() == Some(path)
+    }
+
+    /// Whether `path` is a granted path or an ancestor directory traversed to
+    /// reach one (excluding internal broker pool directories).
+    pub(crate) fn is_grant_ancestor(&self, path: &Path) -> bool {
+        self.writable_file_system || self.grant_ancestors.contains(path)
     }
 
     /// Whether strict-mode allowlist read denials should be audited by the
@@ -605,5 +634,33 @@ mod tests {
         let metadata = std::fs::metadata(root.join("elsewhere")).unwrap();
         let guard = guard(&root);
         assert!(guard.inode_denied((metadata.dev(), metadata.ino())));
+    }
+
+    #[test]
+    fn grant_ancestors_include_path_chain_and_exclude_siblings_and_pools() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let granted = root.join("build/pkg/out");
+        let sibling = root.join("build/ungranted-sibling");
+        let pool_dir = root.join("pool-only/sub");
+        std::fs::create_dir_all(&granted).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::create_dir_all(&pool_dir).unwrap();
+
+        let (_, data, _) = SandboxConfig::builder()
+            .filesystem_strict(true)
+            .writable(crate::ResolvedPath::new(&granted).unwrap())
+            .build()
+            .into_parts();
+        let plan = crate::platform::linux::landlock_rules::plan(&data);
+        let guard = Guard::new(&data, &plan, HashSet::new(), vec![pool_dir.clone()]).unwrap();
+
+        assert!(guard.is_grant_ancestor(&granted));
+        assert!(guard.is_grant_ancestor(&root.join("build/pkg")));
+        assert!(guard.is_grant_ancestor(&root.join("build")));
+        assert!(guard.is_grant_ancestor(&root));
+        assert!(!guard.is_grant_ancestor(&sibling));
+        assert!(!guard.is_grant_ancestor(&pool_dir));
+        assert!(!guard.is_grant_ancestor(&root.join("pool-only")));
     }
 }

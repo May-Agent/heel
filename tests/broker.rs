@@ -1059,13 +1059,31 @@ async fn creation_syscalls_return_eexist_on_existing_granted_target_and_audit_un
     let sandbox = start(builder).await;
     let recorder = sandbox.record_denials().await.unwrap();
 
-    // Existing granted directory under an unwritable parent: creation syscalls
-    // match native Linux VFS by returning EEXIST without recording a denial.
+    // Existing granted directory (and its strict ancestor directories, as walked
+    // by `mkdir -p` / GNU `install -d`) under unwritable parents: creation
+    // syscalls match native Linux VFS by returning EEXIST without recording a
+    // denial.
+    let parent_dir = work_root.join("parent");
+    let parent_str = parent_dir.to_str().unwrap();
+    let work_root_str = work_root.to_str().unwrap();
     let out_str = granted_out_dir.to_str().unwrap();
     let ro_dir_str = readonly_dir.to_str().unwrap();
     let src_str = source_in_out.to_str().unwrap();
+    let o_creat_excl_wronly = format!("{:o}", libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL);
     for (what, args) in [
         ("mkdir on granted writable dir", vec!["mkdir", out_str]),
+        (
+            "mkdir on strict ancestor of granted writable dir (parent)",
+            vec!["mkdir", parent_str],
+        ),
+        (
+            "mkdir on strict ancestor of granted writable dir (work_root)",
+            vec!["mkdir", work_root_str],
+        ),
+        (
+            "open O_CREAT|O_EXCL on strict ancestor of granted writable dir",
+            vec!["open", parent_str, o_creat_excl_wronly.as_str()],
+        ),
         ("mknod on granted writable dir", vec!["mknod-file", out_str]),
         (
             "symlink on granted writable dir",

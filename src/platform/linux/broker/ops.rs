@@ -269,11 +269,12 @@ fn refuse_allowlist_write(
 ///
 /// Matches native Linux VFS (`filename_create` / `lookup_one_qstr_excl`): when
 /// the parent directory is not writable under the positive allowlist, an
-/// already-existing entry whose path is visible under the policy returns
-/// `EEXIST` instead of `EACCES` (for example `mkdir(OUT_DIR)` when `OUT_DIR` is
-/// granted writable but its parent is read-only). Ungranted or read-denied
-/// paths never reveal existence and return `EACCES` (recorded when strict
-/// auditing is enabled).
+/// already-existing entry whose path is visible under the policy — either
+/// granted itself or an ancestor directory traversed to reach a grant (as
+/// walked by `mkdir -p` / GNU `install -d`) — returns `EEXIST` instead of
+/// `EACCES`. Ungranted sibling paths, missing paths, and denied paths never
+/// reveal existence and return `EACCES` (recorded when strict auditing is
+/// enabled).
 fn check_create_parent_or_eexist(
     ctx: &Context,
     call: &Call<'_>,
@@ -286,7 +287,8 @@ fn check_create_parent_or_eexist(
             return Err(refuse(ctx, call, Operation::WriteCreate, target));
         }
         let parent_denied = !g.can_modify_dir(&place.parent_path);
-        let target_visible = !g.read_denied(target) && (g.can_write(target) || g.can_read(target));
+        let target_visible = !g.read_denied(target)
+            && (g.can_write(target) || g.can_read(target) || g.is_grant_ancestor(target));
         (
             parent_denied,
             target_visible,
@@ -681,6 +683,12 @@ fn open_write(
                     return Ok(Reply::Continue);
                 }
                 if !g.can_write(&target) {
+                    if exclusive
+                        && !g.read_denied(&target)
+                        && (g.can_read(&target) || g.is_grant_ancestor(&target))
+                    {
+                        return Err(Errno(libc::EEXIST));
+                    }
                     return Err(refuse_allowlist_write(
                         ctx,
                         call,
