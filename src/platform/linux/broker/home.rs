@@ -210,7 +210,8 @@ fn work(serving: &Arc<Serving>) {
     }
     loop {
         match serving.listener.recv() {
-            Ok(notification) => {
+            Ok(None) => break,
+            Ok(Some(notification)) => {
                 serving.idle.fetch_sub(1, Ordering::AcqRel);
                 serve(serving, &notification);
                 let idle = serving.idle.fetch_add(1, Ordering::AcqRel) + 1;
@@ -218,12 +219,7 @@ fn work(serving: &Arc<Serving>) {
                     break;
                 }
             }
-            Err(error) if error.raw_os_error() == Some(libc::EINTR) => {}
-            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {
-                if serving.listener.is_orphaned() {
-                    break;
-                }
-            }
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EINTR | libc::ENOENT)) => {}
             Err(error) => {
                 serving
                     .shared
