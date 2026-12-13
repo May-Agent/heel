@@ -2095,17 +2095,24 @@ async fn the_threads_that_open_files_for_the_sandbox_hold_no_descriptor_of_the_e
     let sandbox = start(protected(DenyAll, &root, &probe)).await;
     let scratch = root.join("scratch/file");
     std::fs::write(&scratch, "x").unwrap();
-    ask(&sandbox, &probe, &["open", scratch.to_str().unwrap(), "2"]).await;
+    // Keep the listener live for the whole snapshot. After a one-shot probe
+    // exits a worker can vanish between reading fd/0 and fd/1.
+    let mut child = sandbox
+        .command(probe.binary.to_str().unwrap())
+        .args(["open-forever", scratch.to_str().unwrap()])
+        .spawn()
+        .await
+        .expect("start the probe");
 
     let serving = serving_threads();
-    assert!(!serving.is_empty(), "no broker thread is running");
-    // The home thread lives as long as the sandbox, so its table is always read.
     let mut home_read = false;
+    let mut worker_read = false;
     for (task, comm) in serving {
         let Some(table) = table_of(&task) else {
             continue;
         };
         home_read |= comm == HOME_THREAD;
+        worker_read |= comm == "heel-broker";
         for (number, target) in &table {
             assert!(
                 !target.starts_with(sentinels.directory.path()),
@@ -2130,6 +2137,12 @@ async fn the_threads_that_open_files_for_the_sandbox_hold_no_descriptor_of_the_e
         }
     }
     assert!(home_read, "the home thread's table was not read");
+    assert!(worker_read, "no worker's table was read");
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "probe exited during the snapshot"
+    );
+    child.control().kill().await.expect("reap the probe");
 }
 
 fn pipe() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
