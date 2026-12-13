@@ -1,11 +1,11 @@
 //! The seccomp user-notification listener and the reading of the stopped
 //! process's memory.
 //!
-//! Every fact about the notification interface used here was checked against
-//! `kernel/seccomp.c` of Linux 6.12:
+//! Linux's `kernel/seccomp.c` defines the lifecycle of a notification:
 //!
-//! - a receive sleeps until a notification is pending and returns `ENOENT` when
-//!   the stopped task has died, or when the filter has no tasks left;
+//! - poll reports `POLLHUP` when the filter has no tasks left. On Linux 6.8
+//!   a receive can still sleep forever in that state;
+//! - a receive can return `ENOENT` when the stopped task has died;
 //! - a send or an added descriptor is refused with `ENOENT` once the task is
 //!   gone, and with `EINPROGRESS` before the notification was received;
 //! - an added descriptor sent atomically with the reply leaves the notification
@@ -17,6 +17,9 @@
 use std::io;
 use std::mem::{MaybeUninit, size_of};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::sync::{Mutex, PoisonError};
+
+use rustix::event::{PollFd, PollFlags, poll};
 
 /// `SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP`, 6.6: wake the supervisor on the stopped
 /// task's CPU, which keeps a round trip from migrating.
@@ -30,6 +33,7 @@ const PAGE: usize = 4096;
 /// The listener of one filter, shared by the threads that serve it.
 #[derive(Debug)]
 pub(crate) struct Listener {
+    receiver: Mutex<()>,
     fd: OwnedFd,
 }
 
@@ -180,7 +184,10 @@ pub(crate) fn check_sizes() -> crate::error::Result<()> {
 impl Listener {
     /// Adopt a listener received from a sandboxed process.
     pub(crate) fn new(fd: OwnedFd) -> Self {
-        Self { fd }
+        Self {
+            fd,
+            receiver: Mutex::new(()),
+        }
     }
 
     /// Ask the kernel to wake this supervisor on the stopped task's CPU.
@@ -196,8 +203,23 @@ impl Listener {
         cvt(result).map(drop)
     }
 
-    /// Wait for the next notification.
-    pub(crate) fn recv(&self) -> io::Result<libc::seccomp_notif> {
+    /// Wait for a notification or the exit of the last filtered task.
+    pub(crate) fn recv(&self) -> io::Result<Option<libc::seccomp_notif>> {
+        // Only one worker may consume readiness. If two saw the same request,
+        // the second ioctl could sleep past the last task's exit on Linux 6.8.
+        // Answering a call never needs this lock, even if that call blocks.
+        let _receiver = self.receiver.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut fds = [PollFd::new(&self.fd, PollFlags::IN)];
+        poll(&mut fds, None)?;
+        let events = fds[0].revents();
+        if events.contains(PollFlags::HUP) {
+            return Ok(None);
+        }
+        if !events.contains(PollFlags::IN) {
+            return Err(io::Error::other(format!(
+                "unexpected listener events {events:?}"
+            )));
+        }
         let mut notification = MaybeUninit::<libc::seccomp_notif>::zeroed();
         // SAFETY: the kernel requires a zeroed buffer of its structure's size,
         // which `zeroed` provides, and fills it in.
@@ -210,7 +232,7 @@ impl Listener {
         };
         cvt(result)?;
         // SAFETY: the receive succeeded, so the kernel wrote the structure.
-        Ok(unsafe { notification.assume_init() })
+        Ok(Some(unsafe { notification.assume_init() }))
     }
 
     /// Whether the notification `id` is still waiting for a reply, so the task
@@ -226,18 +248,6 @@ impl Listener {
             )
         };
         result == 0
-    }
-
-    /// Whether no task is left that the filter applies to.
-    pub(crate) fn is_orphaned(&self) -> bool {
-        let mut poll = libc::pollfd {
-            fd: self.fd.as_raw_fd(),
-            events: 0,
-            revents: 0,
-        };
-        // SAFETY: one valid `pollfd`, and a zero timeout.
-        let ready = unsafe { libc::poll(&raw mut poll, 1, 0) };
-        ready > 0 && poll.revents & libc::POLLHUP != 0
     }
 
     /// Answer notification `id`.
