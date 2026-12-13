@@ -737,17 +737,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn drain_pipe_propagates_read_errors() {
-        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::os::fd::OwnedFd;
 
-        let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: `pipe` initializes `fds` with two valid descriptors on success.
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        // SAFETY: both descriptors were just created by `pipe`.
-        let (_read_end, write_end) =
-            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let (_read_end, write_end) = std::io::pipe().expect("pipe");
 
         // Reading from the write-only end of a pipe fails deterministically with EBADF.
-        let write_as_file = File::from(write_end);
+        let write_as_file = File::from(OwnedFd::from(write_end));
         let result = smol::block_on(drain_pipe(Some(write_as_file)));
         assert!(
             result.is_err(),

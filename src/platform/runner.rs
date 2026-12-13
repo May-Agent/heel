@@ -1082,19 +1082,10 @@ fn prepare_stdio(
 }
 
 fn create_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0 as c_int; 2];
-    // SAFETY: `pipe` initializes `fds` with two fresh descriptors on success.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: both descriptors were just created by `pipe`.
-    let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    // SAFETY: setting `FD_CLOEXEC` on fresh descriptors.
-    unsafe {
-        let _ = libc::fcntl(r.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
-        let _ = libc::fcntl(w.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
-    }
-    Ok((r, w))
+    // On Linux std creates both ends with pipe2(O_CLOEXEC). Setting the flag
+    // afterwards lets a concurrent runner inherit a writer and suppress EOF.
+    let (reader, writer) = io::pipe()?;
+    Ok((reader.into(), writer.into()))
 }
 
 fn dup_above_stdio(sock: &UnixStream) -> io::Result<OwnedFd> {
@@ -1652,6 +1643,48 @@ mod tests {
     use super::RUNNER_EXECUTABLE;
     #[cfg(heel_static_unix_runner)]
     use super::elf64_has_interp;
+
+    #[test]
+    fn piped_stdio_closes_on_exec_while_another_process_is_alive() {
+        use rustix::event::{PollFd, PollFlags, poll};
+        use rustix::io::{FdFlags, fcntl_getfd};
+        use std::io::Read as _;
+        use std::process::{Command, Stdio};
+
+        let pipes = [0, 1, 2].map(|fd| {
+            let (_, host, child) =
+                super::prepare_stdio(super::StdioConfig::Piped, fd).expect("prepare stdio");
+            let host = host.expect("host end");
+            let child = child.expect("child end");
+            assert!(
+                fcntl_getfd(&host)
+                    .expect("host flags")
+                    .contains(FdFlags::CLOEXEC)
+            );
+            assert!(
+                fcntl_getfd(&child)
+                    .expect("child flags")
+                    .contains(FdFlags::CLOEXEC)
+            );
+            (host, child)
+        });
+        let mut other = Command::new("cat")
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("start independent reader");
+        let [_, (mut stdout, writer), (mut stderr, error_writer)] = pipes;
+        drop((writer, error_writer));
+        let mut fds = [
+            PollFd::new(&stdout, PollFlags::IN),
+            PollFd::new(&stderr, PollFlags::IN),
+        ];
+        let ready = poll(&mut fds, Some(&rustix::event::Timespec::default())).expect("poll pipes");
+        assert!(other.try_wait().expect("check reader").is_none());
+        assert!(other.wait().expect("reap reader").success());
+        assert_eq!(ready, 2);
+        assert_eq!(stdout.read(&mut [0]).expect("stdout EOF"), 0);
+        assert_eq!(stderr.read(&mut [0]).expect("stderr EOF"), 0);
+    }
 
     #[test]
     fn embedded_linux_runner_has_no_dynamic_interpreter_when_built_static() {
