@@ -865,13 +865,8 @@ impl Runner {
             .take()
         {
             #[cfg(target_os = "macos")]
-            {
-                // SAFETY: runner was started in its own process group (`pgrp == pid`).
-                unsafe {
-                    let _ = libc::kill(-(child.id() as i32), libc::SIGKILL);
-                }
-                let _ = child.kill();
-            }
+            // Match the Linux subreaper's shutdown budget above.
+            finish_macos_runner(&mut child, std::time::Duration::from_secs(5));
             let _ = child.wait();
         }
         #[cfg(target_os = "linux")]
@@ -880,6 +875,60 @@ impl Runner {
         {
             let _ = poll_pidfd_exit(&pidfd, 5_000);
         }
+    }
+}
+
+/// Closing the control socket asks the runner to kill and reap its own
+/// children. Killing it immediately races those waits, orphaning the commands.
+#[cfg(target_os = "macos")]
+fn finish_macos_runner(child: &mut std::process::Child, budget: std::time::Duration) {
+    use polling::os::kqueue::{PollerKqueueExt, Process, ProcessOps};
+    use polling::{Events, PollMode, Poller};
+
+    let wait = || -> io::Result<bool> {
+        let poller = Poller::new()?;
+        // SAFETY: the poller is dropped inside this closure, before the
+        // caller can release or reap the runner.
+        let exit = unsafe { Process::new(child, ProcessOps::Exit) };
+        poller.add_filter(exit, 0, PollMode::Oneshot)?;
+        Ok(poller.wait(&mut Events::new(), Some(budget))? != 0)
+    };
+    let result = wait();
+    // A fast runner can exit before the filter is registered.
+    if matches!(result, Ok(true)) || matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    tracing::warn!(pid = child.id(), ?result, "forcing macOS runner shutdown");
+    // SAFETY: the unreaped runner owns its process group (pgid == pid).
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    let _ = child.kill();
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod shutdown_tests {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::Command;
+    use std::time::Duration;
+
+    #[test]
+    fn preserves_runner_exit_and_terminates_a_stuck_runner() {
+        let mut fast = Command::new("/usr/bin/true")
+            .process_group(0)
+            .spawn()
+            .expect("true");
+        super::finish_macos_runner(&mut fast, Duration::from_secs(1));
+        assert!(fast.wait().expect("runner exit").success());
+
+        let mut stuck = Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .expect("sleep");
+        super::finish_macos_runner(&mut stuck, Duration::ZERO);
+        assert_eq!(
+            stuck.wait().expect("forced runner exit").signal(),
+            Some(libc::SIGKILL)
+        );
     }
 }
 
