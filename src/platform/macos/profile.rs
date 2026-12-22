@@ -350,6 +350,7 @@ struct SandboxProfile {
     // Host protection
     audit: String,
     deny_keychain_services: bool,
+    allow_mobile_asset_lookup: bool,
     protected: Vec<ProtectedRule>,
     /// The ancestors of the protected locations, guarded against renames and
     /// prepared trees moved into their names.
@@ -509,6 +510,7 @@ pub(crate) fn generate_profile_with_runner(
             escape_str(&denial_tag(config.working_dir()))
         ),
         deny_keychain_services: security.protect_keychain() || config.read_denylist().is_some(),
+        allow_mobile_asset_lookup: config.allow_mobile_asset_lookup,
         protected,
         guarded,
         read_rules,
@@ -1312,6 +1314,26 @@ mod tests {
             !profile.contains("no-log"),
             "a denial that is not logged cannot be recorded"
         );
+    }
+
+    #[test]
+    fn mobile_asset_lookup_is_opt_in_and_keeps_the_keychain_closed() {
+        let service = r#"(allow mach-lookup (global-name "com.apple.mobileassetd.v2"))"#;
+        let (default, _dir) = prepared_config(SandboxConfig::new());
+        assert!(
+            !generate_profile(&default, None)
+                .unwrap()
+                .contains("mobileassetd")
+        );
+
+        let (build, _dir) = prepared_config(
+            SandboxConfig::builder()
+                .allow_mobile_asset_lookup(true)
+                .build(),
+        );
+        let profile = generate_profile(&build, None).unwrap();
+        assert!(profile.contains(service));
+        assert!(!profile.contains("com.apple.SecurityServer"));
     }
 
     #[test]

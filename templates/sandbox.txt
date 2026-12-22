@@ -45,6 +45,9 @@
 (allow mach-lookup (global-name "com.apple.trustd.agent"))                    ; Trust agent
 (allow mach-lookup (global-name "com.apple.TrustEvaluationAgent"))            ; Trust evaluation for SecureTransport clients
 
+{% if allow_mobile_asset_lookup %}
+(allow mach-lookup (global-name "com.apple.mobileassetd.v2"))
+{% endif %}
 ; Launch Services and Core Services
 (allow mach-lookup (global-name "com.apple.lsd.mapdb"))                       ; Launch Services database
 (allow mach-lookup (global-name "com.apple.coreservices.launchservicesd"))    ; Launch Services daemon
