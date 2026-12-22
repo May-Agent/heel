@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.10](https://github.com/May-Agent/heel/compare/heel-v0.10.9...heel-v0.10.10) - 2026-12-22
+
+### Fixed
+
+- *(macos)* let the sandbox runner reap commands before teardown
+- *(macos)* let builds opt in to Xcode component discovery
+- *(linux)* create runner stdio pipes close-on-exec
+- *(linux)* retire broker workers when the last filtered task exits
+- *(linux)* return EEXIST on existing ancestors of granted paths
+- *(linux)* return EEXIST on existing granted targets and audit allowlist writes
+- *(windows)* gate test-only acl::grant behind cfg(test)
+- *(windows)* skip persistent ACL writes when ALL APPLICATION PACKAGES grants access
+- *(windows)* skip unwritable ancestor traverse grants when SeChangeNotifyPrivilege is enabled
+- *(linux)* record strict-mode allowlist read denials when auditing file reads
+- *(child)* make wait cancel-safe, close piped stdin, and expose ChildControl
+
+### Other
+
+- *(linux)* inspect broker descriptors while the command is alive
+- *(linux)* update broker diag tripwire allowlist for files_brokered
+- *(child)* gate repeated wait cancellation on stdin EOF instead of sleep
+
 ## [0.10.9](https://github.com/May-Agent/heel/compare/heel-v0.10.8...heel-v0.10.9) - 2026-12-03
 
 ### Fixed
