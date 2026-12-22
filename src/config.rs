@@ -376,6 +376,8 @@ pub struct SandboxConfigData {
     heel_binary: Option<crate::binary::HeelBinary>,
     external_ipc: Option<crate::ipc::TcpIpcEndpoint>,
     allow_tty_write: bool,
+    #[cfg(target_os = "macos")]
+    pub(crate) allow_mobile_asset_lookup: bool,
     /// The paths every macOS profile of the sandbox carries to attribute its
     /// processes; set once the sandbox has created the files.
     #[cfg(target_os = "macos")]
@@ -794,6 +796,8 @@ impl Default for SandboxConfigBuilder<DenyAll> {
                 // Deny /dev/tty writes by default so all output is captured.
                 allow_tty_write: false,
                 #[cfg(target_os = "macos")]
+                allow_mobile_asset_lookup: false,
+                #[cfg(target_os = "macos")]
                 attribution: Option::None,
                 #[cfg(target_os = "linux")]
                 supervised_spawn: false,
@@ -1186,6 +1190,17 @@ impl<N: NetworkPolicy, I> SandboxConfigBuilder<N, I> {
     #[cfg(target_os = "linux")]
     pub fn supervised_spawn(mut self, enabled: bool) -> Self {
         self.data.supervised_spawn = enabled;
+        self
+    }
+
+    /// Allow lookup of the macOS MobileAsset service used by Xcode to
+    /// locate downloaded toolchains such as Metal. Disabled by default.
+    ///
+    /// This permits connecting to the service. macOS controls which
+    /// operations the client can perform once connected.
+    #[cfg(target_os = "macos")]
+    pub fn allow_mobile_asset_lookup(mut self, enabled: bool) -> Self {
+        self.data.allow_mobile_asset_lookup = enabled;
         self
     }
 
