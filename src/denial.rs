@@ -229,7 +229,7 @@ mod recorder {
             unblock(move || {
                 let predicate =
                     format!("sender == \"Sandbox\" AND eventMessage CONTAINS \"{tag}\"");
-                let mut follower = Command::new(LOG)
+                let follower = Command::new(LOG)
                     .args(["stream", "--style", "ndjson", "--predicate", &predicate])
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
@@ -238,13 +238,9 @@ mod recorder {
                     .map_err(|error| {
                         Error::InitFailed(format!("cannot start {LOG} to follow denials: {error}"))
                     })?;
-                let stdout = follower.stdout.take().ok_or_else(|| {
-                    Error::InitFailed("the denial follower has no standard output".into())
-                })?;
-
-                let denials = Arc::new(Mutex::new(Vec::new()));
+                let (mut recorder, stdout) = Self::attach(follower)?;
                 let (ready_sender, ready) = std::sync::mpsc::channel();
-                let sink = Arc::clone(&denials);
+                let sink = Arc::clone(&recorder.denials);
                 let ready_tag = format!("{tag}:ready");
                 let probe = format!("(version 1)(deny default (with message \"{ready_tag}\"))");
                 let reader = std::thread::Builder::new()
@@ -273,12 +269,7 @@ mod recorder {
                     })
                     .map_err(Error::Io)?;
 
-                // Owned from here, so the follower is stopped on the failure path.
-                let recorder = Self {
-                    follower,
-                    reader: Some(reader),
-                    denials,
-                };
+                recorder.reader = Some(reader);
                 let deadline = std::time::Instant::now() + READY_TIMEOUT;
                 while ready.recv_timeout(PROBE_INTERVAL).is_err() {
                     if std::time::Instant::now() >= deadline {
@@ -296,6 +287,20 @@ mod recorder {
                 Ok(recorder)
             })
             .await
+        }
+
+        // Dropping a Child alone neither stops nor waits for it. Own it
+        // before extracting the pipe or starting the reader can fail.
+        fn attach(follower: Child) -> Result<(Self, std::process::ChildStdout)> {
+            let mut recorder = Self {
+                follower,
+                reader: None,
+                denials: Arc::default(),
+            };
+            let stdout = recorder.follower.stdout.take().ok_or_else(|| {
+                Error::InitFailed("the denial follower has no standard output".into())
+            })?;
+            Ok((recorder, stdout))
         }
 
         /// Stop following and return every denial reported since the recorder
@@ -329,6 +334,25 @@ mod recorder {
         fn drop(&mut self) {
             self.stop();
         }
+    }
+
+    #[test]
+    fn initialization_error_reaps_the_follower_before_returning() {
+        let child = Command::new("/usr/bin/true")
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("start a child without a pipe");
+        let pid = libc::pid_t::try_from(child.id()).expect("child pid");
+        assert!(matches!(
+            DenialRecorder::attach(child),
+            Err(Error::InitFailed(_))
+        ));
+        // SAFETY: pid identifies the child above. A null status pointer
+        // discards its exit status and WNOHANG makes the check immediate.
+        let waited = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+        let error = std::io::Error::last_os_error();
+        assert_eq!(waited, -1);
+        assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
     }
 }
 
