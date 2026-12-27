@@ -2041,6 +2041,27 @@ fn serving_threads() -> Vec<(PathBuf, String)> {
         .collect()
 }
 
+/// A successful spawn does not guarantee that /proc already shows the
+/// worker names. Inspect the same snapshot that satisfied the count.
+async fn wait_for_workers(required: usize) -> Vec<(PathBuf, String)> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let serving = serving_threads();
+        let workers = serving
+            .iter()
+            .filter(|(_, comm)| comm == "heel-broker")
+            .count();
+        if workers >= required {
+            return serving;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected at least {required} broker workers, saw {serving:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// What a thread's descriptor table holds, as the links say, or `None` once
 /// the thread has ended: a spare worker leaves when it is no longer needed,
 /// and an ending thread's table reads empty before its task goes. A
@@ -2104,7 +2125,7 @@ async fn the_threads_that_open_files_for_the_sandbox_hold_no_descriptor_of_the_e
         .await
         .expect("start the probe");
 
-    let serving = serving_threads();
+    let serving = wait_for_workers(1).await;
     let mut home_read = false;
     let mut worker_read = false;
     for (task, comm) in serving {
@@ -2665,21 +2686,7 @@ async fn blocked_opens_make_the_broker_start_spare_workers() {
         .await
         .expect("the probe starts");
     // Each blocked write holds a worker, and the broker keeps one more listening.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        let workers = serving_threads()
-            .iter()
-            .filter(|(_, comm)| comm == "heel-broker")
-            .count();
-        if workers > writers {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{workers} workers while {writers} writes are blocked: no spare was started"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    wait_for_workers(writers + 1).await;
     child.kill().unwrap();
     let _ = child.wait().await;
 }
