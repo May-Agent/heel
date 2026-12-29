@@ -1719,6 +1719,55 @@ mod tests {
     }
 
     #[test]
+    fn named_containers_share_storage_but_release_their_own_aliases() {
+        let identity = test_identity([]);
+        let open = || {
+            Container::named(identity.identity(), NamedProfile::Proxied)
+                .expect("open named profile")
+                .0
+        };
+        let first = open();
+        let second = open();
+        let file = first.private_paths().1.join("private.txt");
+        let other = second.private_paths().1.join("private.txt");
+        assert_ne!(file, other);
+        std::fs::write(&file, b"shared by identity").expect("write through the first alias");
+        assert_eq!(
+            std::fs::canonicalize(&file).expect("first name"),
+            std::fs::canonicalize(&other).expect("second name")
+        );
+        drop(first);
+        assert!(!file.try_exists().expect("the first alias was removed"));
+        assert_eq!(
+            std::fs::read(&other).expect("the second alias remains"),
+            b"shared by identity"
+        );
+        drop(second);
+        assert!(!other.try_exists().expect("the second alias was removed"));
+    }
+
+    #[test]
+    fn a_persistent_profile_cannot_redirect_creation_of_the_private_temp_tree() {
+        let target = crate::platform::unresolved::resolved_tempdir();
+        let identity = test_identity([]);
+        let (first, _) =
+            Container::named(identity.identity(), NamedProfile::Proxied).expect("open profile");
+        let packages = first.profile_folder().join("Packages");
+        drop(first);
+        std::fs::remove_dir_all(&packages).expect("empty private directory tree");
+        crate::platform::unresolved::junction(&packages, target.path());
+        let result = Container::named(identity.identity(), NamedProfile::Proxied);
+        std::fs::remove_dir(&packages).expect("unlink test junction");
+        assert!(result.is_err(), "the recreated profile followed a junction");
+        assert!(
+            std::fs::read_dir(target.path())
+                .expect("read target")
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn dropping_one_named_container_preserves_another_capability_ace() {
         let directory = crate::platform::unresolved::resolved_tempdir();
         let mut identity = test_identity(std::iter::empty::<crate::grant::Grant>());

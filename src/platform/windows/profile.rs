@@ -228,7 +228,9 @@ impl PrivatePaths {
         }
         // A named profile may have several independent live sandboxes.
         let id = format!("heel-{:032x}", rand::random::<u128>());
-        let base = PathBuf::from(format!(r"\\?\{id}"));
+        // Use the local device namespace. The verbatim prefix prevents
+        // cmd.exe from executing a batch file through its TEMP path.
+        let base = PathBuf::from(format!(r"\\.\{id}"));
         let temp = base.join(relative);
         let device = HSTRING::from(id.as_str());
         let target = HSTRING::from(folder);
