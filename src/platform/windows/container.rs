@@ -49,6 +49,10 @@ const WRITE: u32 = FILE_GENERIC_WRITE.0 | DELETE.0 | FILE_DELETE_CHILD.0;
 /// reason directories and files are granted separately below.
 pub(super) const TRAVERSE: u32 = FILE_TRAVERSE.0;
 
+/// Resolve a granted path component without listing it or inheriting any
+/// access into its children.
+const ANCESTOR: u32 = TRAVERSE | FILE_READ_ATTRIBUTES.0;
+
 /// Run a file.
 const EXECUTE: u32 = FILE_GENERIC_EXECUTE.0;
 
@@ -237,8 +241,8 @@ impl Container {
     pub(crate) fn grant_configured_paths(&self, config: &SandboxConfigData) -> Result<()> {
         // Reaching a granted directory means traversing every directory above
         // it, and the working directory sits under a user profile no container
-        // can enter by default. Each ancestor gets traverse and nothing else,
-        // and the grant does not inherit, so their other children stay closed.
+        // can enter by default. Only traversal and the directory's own
+        // attributes are granted. Its other children stay closed.
         //
         // Outside strict mode the host's shared temp directory is readable, as
         // `/tmp` and `/private/var/folders` are on the other backends. It is
@@ -257,6 +261,7 @@ impl Container {
             self.grant_ancestors(&temp)?;
             self.grant_path(&temp, Access::READ)?;
         }
+        self.grant_ancestors(self.profile_folder())?;
         self.grant_ancestors(config.working_dir())?;
         let workdir_access = if config.working_dir_is_executable() {
             Access::WRITE | Access::EXEC
@@ -438,7 +443,7 @@ impl Container {
         }
     }
 
-    /// Grant traverse on every directory above `path`.
+    /// Allow the path components to be resolved without listing them.
     fn grant_ancestors(&self, path: &Path) -> Result<()> {
         for ancestor in path.ancestors().skip(1) {
             // A drive root is traversable by everyone already, and its ACL
@@ -453,7 +458,7 @@ impl Container {
                     "cannot open the ancestor to the container",
                 )
             })?;
-            if self.holds(ancestor, &opened, TRAVERSE, &[])? {
+            if self.holds(ancestor, &opened, ANCESTOR, &[])? {
                 tracing::debug!(
                     path = %ancestor.display(),
                     "ancestor already grants the container traverse"
@@ -468,7 +473,7 @@ impl Container {
                 continue;
             }
             let name = opened
-                .grant_this_only(self.grantee().as_string(), TRAVERSE)
+                .grant_this_only(self.grantee().as_string(), ANCESTOR)
                 .map_err(|source| {
                     acl_error(
                         ancestor,
@@ -760,7 +765,7 @@ pub(super) fn persistent_path_rights(path: &Path, access: Access) -> u32 {
 pub(super) fn opened_ancestor_is_open(profile: &Profile, opened: &acl::Opened) -> io::Result<bool> {
     let trustees = [profile.sid().as_string(), ALL_APPLICATION_PACKAGES];
     let held = opened.rights(&trustees)?;
-    Ok(held & TRAVERSE == TRAVERSE)
+    Ok(held & ANCESTOR == ANCESTOR)
 }
 
 /// Add package traverse to one opened ancestor without propagating it to its
@@ -770,7 +775,7 @@ pub(super) fn grant_opened_persistent_ancestor(
     opened: &acl::Opened,
 ) -> io::Result<()> {
     opened
-        .grant_this_only(profile.sid().as_string(), TRAVERSE)
+        .grant_this_only(profile.sid().as_string(), ANCESTOR)
         .map(|_| ())
 }
 
