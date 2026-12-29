@@ -150,28 +150,58 @@ async fn private_temp_supports_both_win32_path_spellings() {
         .to_str()
         .unwrap();
     assert!(name.starts_with("heel-"));
+    let data = base.ancestors().nth(4).unwrap();
+    let private = base.parent().unwrap();
+    let suffix = base.strip_prefix(data).unwrap().to_str().unwrap();
+    let nested = private.join(suffix);
+    std::fs::create_dir_all(&nested).unwrap();
     let device = HSTRING::from(name);
-    let target = HSTRING::from(base);
-    // SAFETY: both strings are NUL-terminated, and the device name belongs
-    // to the ephemeral profile created by this test.
-    unsafe { DefineDosDeviceW(DDD_NO_BROADCAST_SYSTEM, &device, &target) }.unwrap();
-    let report = run(
-        &sandbox,
-        &program,
-        &["temp", &format!(r"\\?\{name}\"), &format!(r"\\.\{name}\")],
-    )
-    .await;
-    // SAFETY: remove just the exact mapping created above.
-    unsafe {
-        DefineDosDeviceW(
-            DDD_NO_BROADCAST_SYSTEM | DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE,
-            &device,
-            &target,
+    let mut results = Vec::new();
+    for (kind, folder) in [("standard", data), ("nested", private)] {
+        let target = HSTRING::from(folder);
+        // SAFETY: both strings are NUL-terminated and owned through removal.
+        unsafe { DefineDosDeviceW(DDD_NO_BROADCAST_SYSTEM, &device, &target) }.unwrap();
+        let report = run(
+            &sandbox,
+            &program,
+            &[
+                "report",
+                "verbatim",
+                &format!(r"\\?\{name}\{suffix}"),
+                "local",
+                &format!(r"\\.\{name}\{suffix}"),
+            ],
         )
+        .await;
+        // SAFETY: remove only this exact alias and destination.
+        unsafe {
+            DefineDosDeviceW(
+                DDD_NO_BROADCAST_SYSTEM | DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE,
+                &device,
+                &target,
+            )
+        }
+        .unwrap();
+        let names: Vec<_> = report
+            .lines()
+            .filter(|line| {
+                [
+                    "step=long_path",
+                    "step=short_path",
+                    "step=open",
+                    "step=canonicalize",
+                ]
+                .iter()
+                .any(|p| line.starts_with(p))
+            })
+            .map(str::to_owned)
+            .collect();
+        results.push((kind, names));
     }
-    .unwrap();
-    for step in ["short_path", "long_path"] {
-        let ok = format!("step={step} path=private ok");
-        assert!(report.lines().any(|line| line == ok), "{report}");
-    }
+    assert!(
+        results
+            .iter()
+            .all(|(_, names)| names.len() == 8 && names.iter().all(|line| line.contains(" ok"))),
+        "{results:#?}"
+    );
 }

@@ -42,15 +42,6 @@ impl LaunchFixture {
 /// Launch `cmd.exe` with `args` inside the fixture's container and return the
 /// child, whose streams the caller may still want.
 fn cmd(fixture: &LaunchFixture, args: &[&str], stdio: Stdio) -> AppContainerChild {
-    cmd_env(fixture, args, stdio, |_| {})
-}
-
-fn cmd_env(
-    fixture: &LaunchFixture,
-    args: &[&str],
-    stdio: Stdio,
-    configure: impl FnOnce(&mut Launch<'_>),
-) -> AppContainerChild {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("heel=trace")
         .try_init();
@@ -67,7 +58,7 @@ fn cmd_env(
         stderr: StdioConfig::Inherit,
     };
     let root = std::env::var_os("SystemRoot").expect("Windows SystemRoot");
-    let mut options = Launch {
+    let options = Launch {
         package: Some(fixture.container.sid()),
         capabilities: &[],
         exe: PathBuf::from(&root).join("System32").join("cmd.exe"),
@@ -84,7 +75,6 @@ fn cmd_env(
         memory_bytes: None,
         priority: ProcessPriority::default(),
     };
-    configure(&mut options);
     let launched = launch::launch(&options).expect("zero-capability native launch");
     AppContainerChild::new(launched, None)
 }
@@ -159,72 +149,4 @@ fn launch_keeps_two_capability_entries_in_order() {
         // SAFETY: both are valid SIDs for the duration of the call.
         assert!(unsafe { EqualSid(entry.Sid, sid.as_psid()) }.is_ok());
     }
-}
-
-#[test]
-fn private_temp_launch_spelling() {
-    use windows::Win32::Storage::FileSystem::{
-        DDD_EXACT_MATCH_ON_REMOVE, DDD_NO_BROADCAST_SYSTEM, DDD_REMOVE_DEFINITION, DefineDosDeviceW,
-    };
-    use windows::core::HSTRING;
-    let fixture = LaunchFixture::new();
-    let folder = fixture.container.profile_folder();
-    let profile = folder
-        .parent()
-        .unwrap()
-        .file_name()
-        .unwrap()
-        .to_str()
-        .unwrap();
-    let device = HSTRING::from(profile);
-    let target = HSTRING::from(folder);
-    let local = format!(r"\\?\{profile}\");
-    let temp = format!(r"{local}Temp");
-    // SAFETY: strings are NUL-terminated. This sandbox owns the profile.
-    unsafe { DefineDosDeviceW(DDD_NO_BROADCAST_SYSTEM, &device, &target) }.unwrap();
-    let mut outputs = Vec::new();
-    for mode in ["original", "direct", "nested"] {
-        let mut child = cmd_env(
-            &fixture,
-            &["/D", "/C", "set LOCALAPPDATA & set TMP & set TEMP"],
-            Stdio::Pipe,
-            |options| {
-                for (key, value) in &mut options.env {
-                    if key == "TEMP" || key == "TMP" || key == "TMPDIR" {
-                        *value = temp.clone().into();
-                    }
-                    if key == "LOCALAPPDATA" {
-                        match mode {
-                            "original" => {}
-                            "direct" => *value = folder.as_os_str().to_owned(),
-                            "nested" => *value = local.clone().into(),
-                            _ => unreachable!(),
-                        }
-                    }
-                }
-            },
-        );
-        let mut output = String::new();
-        child
-            .stdout()
-            .as_mut()
-            .unwrap()
-            .read_to_string(&mut output)
-            .unwrap();
-        assert!(child.wait().unwrap().success());
-        outputs.push((mode, output));
-    }
-    // SAFETY: only remove the exact name and directory created above.
-    unsafe {
-        DefineDosDeviceW(
-            DDD_NO_BROADCAST_SYSTEM | DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE,
-            &device,
-            &target,
-        )
-    }
-    .unwrap();
-    assert!(
-        outputs[0].1.lines().any(|s| s == format!("TMP={temp}")),
-        "{outputs:?}"
-    );
 }
