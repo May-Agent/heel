@@ -30,6 +30,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::IO::IO_STATUS_BLOCK;
+use windows::Win32::UI::Shell::{FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::core::{HRESULT, HSTRING, PCWSTR, PWSTR};
 
 use super::machine_lock;
@@ -180,11 +181,7 @@ impl Profile {
         // through the call.
         let folder = unsafe { GetAppContainerFolderPath(PCWSTR(sid_wide.as_ptr())) }
             .map_err(Win32Failure::call("GetAppContainerFolderPath"))?;
-        let folder = TaskWide(folder);
-        // SAFETY: `folder` is the NUL-terminated path returned by the API.
-        Ok(PathBuf::from(OsString::from_wide(unsafe {
-            folder.0.as_wide()
-        })))
+        Ok(TaskWide(folder).path())
     }
 
     /// The package SID used by the token and persistent grants.
@@ -364,13 +361,33 @@ fn unexpected_folder(folder: &Path, profile_name: &str) -> Win32Failure {
     ))
 }
 
-/// A `CoTaskMem` string returned by `GetAppContainerFolderPath`.
+/// The system folder checked by the shell for CommonApplicationData.
+/// The child's environment cannot choose the directory to be granted.
+pub(super) fn program_data() -> Result<PathBuf, Win32Failure> {
+    // SAFETY: the folder identifier is valid for the call. A null token
+    // queries the current user. The shell returns a task-allocated string.
+    let path = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramData, KF_FLAG_DEFAULT, None) }
+        .map_err(Win32Failure::call(
+            "SHGetKnownFolderPath(FOLDERID_ProgramData)",
+        ))?;
+    Ok(TaskWide(path).path())
+}
+
+/// A task-allocated folder path returned by the shell or the profile API.
 struct TaskWide(PWSTR);
+
+impl TaskWide {
+    fn path(&self) -> PathBuf {
+        // SAFETY: both folder APIs return a NUL-terminated string that
+        // remains allocated until this owner is dropped.
+        PathBuf::from(OsString::from_wide(unsafe { self.0.as_wide() }))
+    }
+}
 
 impl Drop for TaskWide {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: `GetAppContainerFolderPath` allocates this string for
+            // SAFETY: both folder APIs allocate this string for
             // the caller with the `CoTaskMemFree` deallocation contract.
             unsafe { CoTaskMemFree(Some(self.0.0.cast())) };
         }
