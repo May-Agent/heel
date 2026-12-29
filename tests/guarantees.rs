@@ -423,7 +423,7 @@ impl Swap {
             .args([
                 "/D",
                 "/C",
-                "cd /d %PARENT% && rmdir %SWAPPED% && mklink /J %SWAPPED% %DESTINATION%",
+                "cd /d %PARENT% || exit /b 20 & rmdir %SWAPPED% || exit /b 21 & mklink /J %SWAPPED% %DESTINATION% || exit /b 22",
             ])
             .env("PARENT", self.parent.to_str().expect("test parent"))
             .env("SWAPPED", self.swapped.to_str().expect("swapped path"))
@@ -431,7 +431,10 @@ impl Swap {
             .output()
             .await
             .expect("cmd.exe runs");
-        assert!(output.status.success(), "sandbox junction: {output:?}");
+        assert!(
+            output.status.success(),
+            "sandbox junction (20 cd, 21 rmdir, 22 mklink): {output:?}"
+        );
     }
 
     /// The swapped directory becomes a link to the target, then the sandboxed
