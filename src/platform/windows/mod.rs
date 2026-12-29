@@ -309,9 +309,7 @@ impl WindowsBackend {
             cwd: request.working_dir().to_path_buf(),
             env: environment(
                 &request,
-                self.container
-                    .as_ref()
-                    .map(|container| (container.local_app_data(), container.profile_folder())),
+                self.container.as_ref().map(Container::private_paths),
             ),
             stdio: stdio(request.stdout),
             memory_bytes: limits
@@ -388,19 +386,14 @@ fn environment(
     }
 
     match container_paths {
-        // Windows rewrites a child's LOCALAPPDATA to
-        // `<LOCALAPPDATA>\Packages\<profile>\AC` and derives TEMP/TMP beneath
-        // it. GetAppContainerFolderPath reports the existing profile folder;
-        // passing its validated base makes the rewritten value name that
-        // folder. The explicit TEMP/TMP values match what Windows derives, and
-        // TMPDIR follows TEMP for programs that consult it.
-        Some((local_app_data, profile_folder)) => {
+        // Windows derives TEMP and TMP from LOCALAPPDATA at launch.
+        // Give programs consulting TMPDIR the same private path.
+        Some((local_app_data, temp)) => {
             env.retain(|(name, _)| {
                 !["LOCALAPPDATA", "TEMP", "TMP", "TMPDIR"]
                     .iter()
                     .any(|reserved| env_name_eq(name, reserved))
             });
-            let temp = profile_folder.join("Temp");
             env.push(("LOCALAPPDATA".into(), local_app_data.as_os_str().to_owned()));
             env.push(("TEMP".into(), temp.as_os_str().to_owned()));
             env.push(("TMP".into(), temp.as_os_str().to_owned()));

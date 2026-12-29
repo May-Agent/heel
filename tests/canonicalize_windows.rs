@@ -121,3 +121,15 @@ async fn the_sandbox_cannot_open_the_mount_manager_to_change_mount_points() {
         "the mount manager must refuse read and write access to the sandbox: {report}"
     );
 }
+
+#[tokio::test]
+async fn private_temp_supports_both_win32_path_spellings() {
+    let tools = fixtures::tempdir();
+    let program = probe(tools.path());
+    let sandbox = sandbox_with(tools.path(), &[]).await;
+    let report = run(&sandbox, &program, &["temp"]).await;
+    for step in ["short_path", "long_path"] {
+        let ok = format!("step={step} path=private ok");
+        assert!(report.lines().any(|line| line == ok), "{report}");
+    }
+}

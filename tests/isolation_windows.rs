@@ -121,6 +121,23 @@ async fn the_temp_directory_is_private_to_the_container() {
     )
     .await;
     assert_eq!(stdout(&written), "written", "{}", stderr(&written));
+    let file = Path::new(&temp).join("probe.txt");
+    let other = default_sandbox().await;
+    let actual = fs::canonicalize(&file).expect("real profile file");
+    for path in [&file, &actual] {
+        let (owner, outsider) = tokio::join!(
+            read_inside(&sandbox, path, "written"),
+            read_inside(&other, path, "written")
+        );
+        assert!(
+            owner.status.success(),
+            "owner cannot read {path:?}: {owner:?}"
+        );
+        assert!(
+            !outsider.status.success(),
+            "another sandbox can read {path:?}"
+        );
+    }
 }
 
 #[tokio::test]

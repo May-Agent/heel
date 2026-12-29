@@ -13,7 +13,7 @@
 //! report rather than a status. It uses only `std` and the Win32 calls it
 //! declares below, because fixtures are compiled with a bare `rustc`.
 
-use std::ffi::{OsStr, c_void};
+use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
 type Handle = *mut c_void;
@@ -222,6 +222,26 @@ fn mount_manager() {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("temp") => {
+            let dir = std::env::temp_dir();
+            let name = dir.to_str().expect("temp path");
+            let file = dir.join("temp-name-probe.txt");
+            std::fs::write(&file, b"private").expect("write in the container's temp directory");
+            report("temp", name);
+            for (key, path) in [
+                ("short_path", short_path(name)),
+                ("long_path", long_path(name)),
+            ] {
+                if let Ok(Some(path)) = path {
+                    let bytes =
+                        std::fs::read(std::path::Path::new(&path).join("temp-name-probe.txt"))
+                            .expect("open the same file through the other spelling");
+                    assert_eq!(bytes, b"private");
+                    say(key, "private", Ok(None));
+                }
+            }
+            std::fs::remove_file(file).unwrap();
+        }
         Some("report") => {
             let paths = &args[1..];
             assert!(
