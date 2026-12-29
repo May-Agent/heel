@@ -121,3 +121,57 @@ async fn the_sandbox_cannot_open_the_mount_manager_to_change_mount_points() {
         "the mount manager must refuse read and write access to the sandbox: {report}"
     );
 }
+
+#[tokio::test]
+async fn private_temp_supports_both_win32_path_spellings() {
+    use windows::Win32::Storage::FileSystem::{
+        DDD_EXACT_MATCH_ON_REMOVE, DDD_NO_BROADCAST_SYSTEM, DDD_REMOVE_DEFINITION, DefineDosDeviceW,
+    };
+    use windows::core::HSTRING;
+
+    let tools = fixtures::tempdir();
+    let program = probe(tools.path());
+    let sandbox = sandbox_with(tools.path(), &[]).await;
+    let output = sandbox
+        .command("cmd.exe")
+        .args(["/D", "/C", "echo %TEMP%"])
+        .output()
+        .await
+        .expect("read temp path");
+    assert!(output.status.success());
+    let path = String::from_utf8(output.stdout).unwrap();
+    let base = Path::new(path.trim());
+    let name = base
+        .ancestors()
+        .nth(2)
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(name.starts_with("heel-"));
+    let device = HSTRING::from(name);
+    let target = HSTRING::from(base);
+    // SAFETY: both strings are NUL-terminated, and the device name belongs
+    // to the ephemeral profile created by this test.
+    unsafe { DefineDosDeviceW(DDD_NO_BROADCAST_SYSTEM, &device, &target) }.unwrap();
+    let report = run(
+        &sandbox,
+        &program,
+        &["temp", &format!(r"\\?\{name}\"), &format!(r"\\.\{name}\")],
+    )
+    .await;
+    // SAFETY: remove just the exact mapping created above.
+    unsafe {
+        DefineDosDeviceW(
+            DDD_NO_BROADCAST_SYSTEM | DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE,
+            &device,
+            &target,
+        )
+    }
+    .unwrap();
+    for step in ["short_path", "long_path"] {
+        let ok = format!("step={step} path=private ok");
+        assert!(report.lines().any(|line| line == ok), "{report}");
+    }
+}
