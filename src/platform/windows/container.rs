@@ -11,6 +11,7 @@
 //! deny-all policy needs. A filtering policy is enforced by the proxy instead,
 //! and reaching the proxy needs the loopback exemption below.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 use std::sync::Mutex;
@@ -235,6 +236,24 @@ impl Container {
     /// Nothing outside these grants is reachable, so a path that cannot be
     /// granted is an error rather than a silently missing permission.
     pub(crate) fn grant_configured_paths(&self, config: &SandboxConfigData) -> Result<()> {
+        let mut roots = BTreeSet::new();
+        let mut include_volume = |path: &Path| {
+            if let Some(root) = drive_root(path) {
+                roots.insert(root.to_owned());
+            }
+        };
+        include_volume(self.profile_folder());
+        if let Some(identity) = config.identity() {
+            for grant in identity.persistent_grants() {
+                include_volume(grant.path());
+            }
+        }
+        let mut grant_tree = |path: &Path, access| {
+            include_volume(path);
+            self.grant_ancestors(path)?;
+            self.grant_path(path, access)
+        };
+
         // Reaching a granted directory means traversing every directory above
         // it, and the working directory sits under a user profile no container
         // can enter by default. Each ancestor gets traverse and nothing else,
@@ -254,34 +273,33 @@ impl Container {
             // resolved path.
             let temp = dunce::canonicalize(std::env::temp_dir())
                 .map_err(|source| Error::path(std::env::temp_dir(), source))?;
-            self.grant_ancestors(&temp)?;
-            self.grant_path(&temp, Access::READ)?;
+            grant_tree(&temp, Access::READ)?;
         }
-        self.grant_ancestors(config.working_dir())?;
         let workdir_access = if config.working_dir_is_executable() {
             Access::WRITE | Access::EXEC
         } else {
             Access::WRITE
         };
-        self.grant_path(config.working_dir(), workdir_access)?;
+        grant_tree(config.working_dir(), workdir_access)?;
 
         for grant in config.grants() {
-            self.grant_ancestors(grant.path())?;
-            self.grant_path(grant.path(), grant.access())?;
+            grant_tree(grant.path(), grant.access())?;
         }
 
         if let Some(python) = config.python() {
             // A virtual environment is run from, and pip writes executables into
             // it, so it is the one place that is deliberately both.
-            self.grant_ancestors(python.venv().path())?;
             let access = if python.allow_pip_install() {
                 Access::WRITE | Access::EXEC
             } else {
                 Access::EXEC
             };
-            self.grant_path(python.venv().path(), access)?;
+            grant_tree(python.venv().path(), access)?;
         }
 
+        for root in roots {
+            self.grant_volume_query(&root)?;
+        }
         self.grant_null_device();
         self.grant_mount_manager();
 
@@ -438,11 +456,33 @@ impl Container {
         }
     }
 
+    /// Before resolving an absolute command file or directory, cmd.exe opens
+    /// the drive root synchronously. SYNCHRONIZE alone allows this query.
+    /// It grants neither listing nor attributes, and must never propagate.
+    fn grant_volume_query(&self, root: &Path) -> Result<()> {
+        let opened = acl::open(root)
+            .map_err(|source| acl_error(root, source, "cannot open the drive root"))?;
+        if self.holds(root, &opened, SYNCHRONIZE.0, &[])? {
+            return Ok(());
+        }
+        if !opened.can_write_dacl() {
+            // A standard user may not own the volume. File I/O on the
+            // granted paths still works without a volume query.
+            tracing::warn!(path = %root.display(),
+                "cannot grant SYNCHRONIZE on the drive root, cmd.exe may reject absolute paths");
+            return Ok(());
+        }
+        let name = opened
+            .grant_this_only(self.grantee().as_string(), SYNCHRONIZE.0)
+            .map_err(|source| acl_error(root, source, "cannot enable drive queries"))?;
+        self.record(name, Removal::ThisOnly);
+        Ok(())
+    }
+
     /// Grant traverse on every directory above `path`.
     fn grant_ancestors(&self, path: &Path) -> Result<()> {
         for ancestor in path.ancestors().skip(1) {
-            // A drive root is traversable by everyone already, and its ACL
-            // is not ours to change.
+            // Drive queries are granted separately, once per volume.
             if ancestor.parent().is_none() {
                 continue;
             }
@@ -659,6 +699,19 @@ impl Container {
                  rights; run with them, or use the deny-all policy, which needs no proxy."
             ))
         })
+    }
+}
+
+/// A network share has no local drive root to open for a volume query.
+fn drive_root(path: &Path) -> Option<&Path> {
+    use std::path::{Component, Prefix};
+    match path.components().next()? {
+        Component::Prefix(prefix)
+            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) =>
+        {
+            path.ancestors().last()
+        }
+        _ => None,
     }
 }
 
@@ -1038,6 +1091,26 @@ mod tests {
                 .is_empty(),
             "a directory the container cannot reach must be written to its DACL"
         );
+    }
+
+    #[test]
+    fn volume_query_is_per_sandbox_non_inheriting_and_revoked() {
+        let directory = crate::platform::unresolved::resolved_tempdir();
+        let path = directory.path();
+        let opened = acl::open(path).expect("open the test volume stand-in");
+        let container = Container::create().expect("a container");
+        let sid = container.grantee().as_string().to_owned();
+        container.grant_volume_query(path).expect("allow query");
+        assert_eq!(
+            opened.tree_rights(&[&sid]).expect("read the query entry"),
+            acl::TreeRights {
+                this: SYNCHRONIZE.0,
+                child_dirs: 0,
+                child_files: 0
+            }
+        );
+        drop(container);
+        assert!(!opened.names_trustee(&sid).expect("check removal"));
     }
 
     #[test]
