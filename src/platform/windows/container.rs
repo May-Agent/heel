@@ -297,9 +297,16 @@ impl Container {
             grant_tree(python.venv().path(), access)?;
         }
 
+        // cmd.exe opens each drive root synchronously before resolving
+        // absolute command files. It needs no directory attributes.
         for root in roots {
-            self.grant_volume_query(&root)?;
+            self.grant_directory_query(&root, SYNCHRONIZE.0)?;
         }
+        // The shell checks that CommonApplicationData exists. If that
+        // query fails, .NET returns an empty path to MSBuild's FileTracker.
+        let common = super::profile::program_data()
+            .map_err(|source| Error::InitFailed(super::with_causes(&source)))?;
+        self.grant_directory_query(&common, FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0)?;
         self.grant_null_device();
         self.grant_mount_manager();
 
@@ -456,25 +463,24 @@ impl Container {
         }
     }
 
-    /// Before resolving an absolute command file or directory, cmd.exe opens
-    /// the drive root synchronously. SYNCHRONIZE alone allows this query.
-    /// It grants neither listing nor attributes, and must never propagate.
-    fn grant_volume_query(&self, root: &Path) -> Result<()> {
-        let opened = acl::open(root)
-            .map_err(|source| acl_error(root, source, "cannot open the drive root"))?;
-        if self.holds(root, &opened, SYNCHRONIZE.0, &[])? {
+    /// Query a machine directory without listing it or opening its contents.
+    /// The entry is confined to this directory and revoked on drop.
+    fn grant_directory_query(&self, path: &Path, rights: u32) -> Result<()> {
+        let opened = acl::open(path)
+            .map_err(|source| acl_error(path, source, "cannot open the system directory"))?;
+        if self.holds(path, &opened, rights, &[])? {
             return Ok(());
         }
         if !opened.can_write_dacl() {
-            // A standard user may not own the volume. File I/O on the
-            // granted paths still works without a volume query.
-            tracing::warn!(path = %root.display(),
-                "cannot grant SYNCHRONIZE on the drive root, cmd.exe may reject absolute paths");
+            // A standard user may not own the directory. File I/O on
+            // explicitly granted paths still works without this query.
+            tracing::warn!(path = %path.display(), rights,
+                "cannot grant the system directory query to the container");
             return Ok(());
         }
         let name = opened
-            .grant_this_only(self.grantee().as_string(), SYNCHRONIZE.0)
-            .map_err(|source| acl_error(root, source, "cannot enable drive queries"))?;
+            .grant_this_only(self.grantee().as_string(), rights)
+            .map_err(|source| acl_error(path, source, "cannot enable the directory query"))?;
         self.record(name, Removal::ThisOnly);
         Ok(())
     }
@@ -1094,23 +1100,27 @@ mod tests {
     }
 
     #[test]
-    fn volume_query_is_per_sandbox_non_inheriting_and_revoked() {
-        let directory = crate::platform::unresolved::resolved_tempdir();
-        let path = directory.path();
-        let opened = acl::open(path).expect("open the test volume stand-in");
-        let container = Container::create().expect("a container");
-        let sid = container.grantee().as_string().to_owned();
-        container.grant_volume_query(path).expect("allow query");
-        assert_eq!(
-            opened.tree_rights(&[&sid]).expect("read the query entry"),
-            acl::TreeRights {
-                this: SYNCHRONIZE.0,
-                child_dirs: 0,
-                child_files: 0
-            }
-        );
-        drop(container);
-        assert!(!opened.names_trustee(&sid).expect("check removal"));
+    fn directory_queries_are_per_sandbox_non_inheriting_and_revoked() {
+        for rights in [SYNCHRONIZE.0, FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0] {
+            let directory = crate::platform::unresolved::resolved_tempdir();
+            let path = directory.path();
+            let opened = acl::open(path).expect("open the test volume stand-in");
+            let container = Container::create().expect("a container");
+            let sid = container.grantee().as_string().to_owned();
+            container
+                .grant_directory_query(path, rights)
+                .expect("allow query");
+            assert_eq!(
+                opened.tree_rights(&[&sid]).expect("read the query entry"),
+                acl::TreeRights {
+                    this: rights,
+                    child_dirs: 0,
+                    child_files: 0
+                }
+            );
+            drop(container);
+            assert!(!opened.names_trustee(&sid).expect("check removal"));
+        }
     }
 
     #[test]

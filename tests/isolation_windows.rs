@@ -140,6 +140,76 @@ async fn the_temp_directory_is_private_to_the_container() {
     }
 }
 
+/// Use the shell's verified lookup, as .NET Framework does for
+/// Environment.GetFolderPath(SpecialFolder.CommonApplicationData).
+fn common_data_path() -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::Foundation::MAX_PATH;
+    use windows::Win32::UI::Shell::{CSIDL_COMMON_APPDATA, SHGFP_TYPE_CURRENT, SHGetFolderPathW};
+    let mut path = [0_u16; MAX_PATH as usize];
+    // SAFETY: the output is a writable MAX_PATH buffer. The null token
+    // asks about the calling process and the flags request verification.
+    unsafe {
+        SHGetFolderPathW(
+            None,
+            CSIDL_COMMON_APPDATA as i32,
+            None,
+            SHGFP_TYPE_CURRENT.0 as u32,
+            &mut path,
+        )
+    }
+    .expect("the shell resolves CommonApplicationData");
+    let end = path
+        .iter()
+        .position(|&ch| ch == 0)
+        .expect("terminated path");
+    let root = PathBuf::from(std::ffi::OsString::from_wide(&path[..end]));
+    assert!(root.is_absolute(), "invalid common folder {root:?}");
+    root
+}
+
+#[test]
+fn common_data_child() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS};
+    let Some(file) = std::env::var_os("HEEL_COMMON_DATA_FILE") else {
+        return;
+    };
+    let file = PathBuf::from(file);
+    let root = common_data_path();
+    let denied = std::io::ErrorKind::PermissionDenied;
+    assert_eq!(fs::read_dir(&root).unwrap_err().kind(), denied);
+    assert_eq!(fs::read(file).unwrap_err().kind(), denied);
+    let write = fs::OpenOptions::new()
+        .access_mode(FILE_ADD_FILE.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(&root);
+    assert_eq!(write.unwrap_err().kind(), denied);
+    fs::write("common-data-path", root.as_os_str().as_encoded_bytes()).unwrap();
+}
+
+#[tokio::test]
+async fn the_shell_finds_common_data_without_access_to_its_contents() {
+    let common = common_data_path();
+    let directory = tempfile::tempdir_in(&common).expect("host creates a private folder");
+    let file = directory.path().join("private.txt");
+    fs::write(&file, "private").unwrap();
+    let program = std::env::current_exe().unwrap();
+    let sandbox = default_sandbox().await;
+    let output = sandbox
+        .command(program.to_str().unwrap())
+        .args(["--exact", stringify!(common_data_child), "--nocapture"])
+        .env("HEEL_COMMON_DATA_FILE", file.to_str().unwrap())
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read(sandbox.working_dir().join("common-data-path")).unwrap(),
+        common.as_os_str().as_encoded_bytes(),
+    );
+}
+
 #[tokio::test]
 async fn command_processor_resolves_granted_directories_but_not_their_siblings() {
     let root = fixtures::tempdir();
