@@ -124,6 +124,60 @@ async fn the_temp_directory_is_private_to_the_container() {
 }
 
 #[tokio::test]
+async fn command_processor_resolves_granted_directories_but_not_their_siblings() {
+    let root = fixtures::tempdir();
+    let parent = root.path().join("parent");
+    let granted = parent.join("directory");
+    fs::create_dir_all(&granted).unwrap();
+    fs::write(parent.join("private.txt"), "unrelated").unwrap();
+    fs::write(granted.join("probe.cmd"), "@echo inside\r\n").unwrap();
+    let config = SandboxConfigBuilder::default()
+        .grant(fixtures::resolved(&granted), Access::READ | Access::EXEC)
+        .build();
+    let sandbox = Sandbox::with_config_and_executor(config, executor_core::tokio::TokioGlobal)
+        .await
+        .expect("start the sandbox");
+    let run = |command: &str| {
+        sandbox
+            .command("cmd.exe")
+            .args(["/Q", "/D", "/C", command])
+            .env("GRANTED", granted.to_str().unwrap())
+            .env("PARENT", parent.to_str().unwrap())
+    };
+    for command in [r"dir /b %PARENT%", r"type %PARENT%\private.txt"] {
+        let out = run(command).output().await.unwrap();
+        assert!(!out.status.success(), "{command}: {out:?}");
+    }
+    let read = run(r"type %GRANTED%\probe.cmd").output().await.unwrap();
+    assert_eq!(stdout(&read), "@echo inside", "{read:?}");
+    let listed = run("dir /b %GRANTED%").output().await.unwrap();
+    let entered = run("cd /d %GRANTED% && cd").output().await.unwrap();
+    let executed = run(r"%GRANTED%\probe.cmd").output().await.unwrap();
+    let temp = run(r"echo @echo inside>%TEMP%\probe.cmd && %TEMP%\probe.cmd")
+        .output()
+        .await
+        .unwrap();
+    let mut paths = Vec::new();
+    for path in granted.ancestors() {
+        let out = sandbox
+            .command("cmd.exe")
+            .args(["/Q", "/D", "/C", r"if exist %CHECK% echo visible"])
+            .env("CHECK", path.to_str().unwrap())
+            .output()
+            .await
+            .unwrap();
+        paths.push((path, stdout(&out)));
+    }
+    assert!(
+        stdout(&listed).eq_ignore_ascii_case("probe.cmd")
+            && stdout(&entered).eq_ignore_ascii_case(granted.to_str().unwrap())
+            && stdout(&executed) == "inside"
+            && stdout(&temp) == "inside",
+        "dir={listed:?}, cd={entered:?}, batch={executed:?}, temporary={temp:?}, attributes={paths:?}"
+    );
+}
+
+#[tokio::test]
 async fn named_sandbox_reads_ordinary_and_persistent_grants() {
     let directory = fixtures::tempdir();
     let ordinary = directory.path().join("ordinary");
