@@ -123,6 +123,62 @@ async fn the_temp_directory_is_private_to_the_container() {
     assert_eq!(stdout(&written), "written", "{}", stderr(&written));
 }
 
+#[test]
+#[ignore = "runs only inside the path test's AppContainer"]
+fn command_path_queries() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{
+        FindClose, FindFirstFileW, GetFileAttributesW, GetFullPathNameW, GetLongPathNameW,
+        GetShortPathNameW, GetVolumeInformationW, GetVolumePathNameW, INVALID_FILE_ATTRIBUTES,
+        WIN32_FIND_DATAW,
+    };
+    use windows::core::PCWSTR;
+
+    let dir = PathBuf::from(std::env::var_os("GRANTED").unwrap());
+    let mut report = Vec::new();
+    for path in dir.join("probe.cmd").ancestors() {
+        let mut buf = [0u16; 1024];
+        let raw: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let name = PCWSTR(raw.as_ptr());
+        let status = |ok: bool| {
+            if ok {
+                0
+            } else {
+                std::io::Error::last_os_error().raw_os_error().unwrap()
+            }
+        };
+        // SAFETY: name points into the live NUL-terminated raw buffer. All
+        // output arguments are disjoint slices or initialized local structs.
+        let (attributes, full, long, short, find, volume, info) = unsafe {
+            let attributes = status(GetFileAttributesW(name) != INVALID_FILE_ATTRIBUTES);
+            let full = status(GetFullPathNameW(name, Some(&mut buf), None) > 0);
+            let long = status(GetLongPathNameW(name, Some(&mut buf)) > 0);
+            let short = status(GetShortPathNameW(name, Some(&mut buf)) > 0);
+            let mut data = WIN32_FIND_DATAW::default();
+            let find = FindFirstFileW(name, &raw mut data)
+                .and_then(|h| FindClose(h))
+                .err()
+                .map(|e| e.code().0 & 0xffff);
+            let volume = GetVolumePathNameW(name, &mut buf)
+                .err()
+                .map(|e| e.code().0 & 0xffff);
+            let info = if path.parent().is_none() {
+                GetVolumeInformationW(name, None, None, None, None, None)
+                    .err()
+                    .map(|e| e.code().0 & 0xffff)
+            } else {
+                None
+            };
+            (attributes, full, long, short, find, volume, info)
+        };
+        let list = fs::read_dir(path).err().and_then(|e| e.raw_os_error());
+        report.push(serde_json::json!([
+            path, attributes, full, long, short, find, volume, info, list
+        ]));
+    }
+    fs::write("paths.json", serde_json::to_vec(&report).unwrap()).unwrap();
+}
+
 #[tokio::test]
 async fn command_processor_resolves_granted_directories_but_not_their_siblings() {
     let root = fixtures::tempdir();
@@ -131,7 +187,10 @@ async fn command_processor_resolves_granted_directories_but_not_their_siblings()
     fs::create_dir_all(&granted).unwrap();
     fs::write(parent.join("private.txt"), "unrelated").unwrap();
     fs::write(granted.join("probe.cmd"), "@echo inside\r\n").unwrap();
+    let probe = root.path().join("query.exe");
+    fs::copy(std::env::current_exe().unwrap(), &probe).unwrap();
     let config = SandboxConfigBuilder::default()
+        .grant(fixtures::resolved(&probe), Access::READ | Access::EXEC)
         .grant(fixtures::resolved(&granted), Access::READ | Access::EXEC)
         .build();
     let sandbox = Sandbox::with_config_and_executor(config, executor_core::tokio::TokioGlobal)
@@ -157,23 +216,26 @@ async fn command_processor_resolves_granted_directories_but_not_their_siblings()
         .output()
         .await
         .unwrap();
-    let mut paths = Vec::new();
-    for path in granted.ancestors() {
-        let out = sandbox
-            .command("cmd.exe")
-            .args(["/Q", "/D", "/C", r"if exist %CHECK% echo visible"])
-            .env("CHECK", path.to_str().unwrap())
-            .output()
-            .await
-            .unwrap();
-        paths.push((path, stdout(&out)));
-    }
+    let query = sandbox
+        .command(probe.to_str().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "command_path_queries",
+            "--nocapture",
+        ])
+        .env("GRANTED", granted.to_str().unwrap())
+        .output()
+        .await
+        .unwrap();
+    assert!(query.status.success(), "{query:?}");
+    let paths = fs::read_to_string(sandbox.working_dir().join("paths.json")).unwrap();
     assert!(
         stdout(&listed).eq_ignore_ascii_case("probe.cmd")
             && stdout(&entered).eq_ignore_ascii_case(granted.to_str().unwrap())
             && stdout(&executed) == "inside"
             && stdout(&temp) == "inside",
-        "dir={listed:?}, cd={entered:?}, batch={executed:?}, temporary={temp:?}, attributes={paths:?}"
+        "dir={listed:?}, cd={entered:?}, batch={executed:?}, temporary={temp:?}, attributes,full,long,short,find,volume,info,list={paths}"
     );
 }
 
