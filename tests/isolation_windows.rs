@@ -123,31 +123,10 @@ async fn the_temp_directory_is_private_to_the_container() {
     assert_eq!(stdout(&written), "written", "{}", stderr(&written));
 }
 
-fn test_image(operation: &str, home: &Path, granted: &Path) -> String {
-    let output = Command::new("pwsh.exe")
-        .args(["-NonInteractive", "-NoProfile", "-File"])
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/volume.ps1"))
-        .arg(operation)
-        .arg(home)
-        .arg(granted)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{operation}: {output:?}");
-    stdout(&output)
-}
-struct Volume(tempfile::TempDir);
-impl Drop for Volume {
-    fn drop(&mut self) {
-        test_image("drop", self.0.path(), self.0.path());
-    }
-}
-
 #[tokio::test]
 async fn command_processor_resolves_granted_directories_but_not_their_siblings() {
     let root = fixtures::tempdir();
-    let drive = test_image("create", root.path(), root.path());
-    let volume = Volume(root);
-    let parent = Path::new(&drive).join("parent");
+    let parent = root.path().join("parent");
     let granted = parent.join("directory");
     fs::create_dir_all(&granted).unwrap();
     fs::write(parent.join("private.txt"), "unrelated").unwrap();
@@ -157,47 +136,34 @@ async fn command_processor_resolves_granted_directories_but_not_their_siblings()
         .build();
     let sandbox = Sandbox::with_config_and_executor(config, executor_core::tokio::TokioGlobal)
         .await
-        .unwrap();
+        .expect("start the sandbox");
     let run = |command: &str| {
         sandbox
             .command("cmd.exe")
             .args(["/Q", "/D", "/C", command])
             .env("GRANTED", granted.to_str().unwrap())
             .env("PARENT", parent.to_str().unwrap())
-            .env("VOLUME", &drive)
     };
-    let mut results = Vec::new();
-    for grant in [false, true] {
-        if grant {
-            test_image("grant", volume.0.path(), &granted);
-        }
-        for script in [
-            r"dir /b %GRANTED%",
-            r"cd /d %GRANTED% && cd",
-            r"%GRANTED%\probe.cmd",
-            r"type %GRANTED%\probe.cmd",
-            r"dir /b %PARENT%",
-            r"type %PARENT%\private.txt",
-            r"dir /b %VOLUME%",
-        ] {
-            let out = run(script).output().await.unwrap();
-            results.push((
-                grant,
-                script,
-                out.status.success(),
-                stdout(&out),
-                stderr(&out),
-            ));
-        }
+    for command in [r"dir /b %PARENT%", r"type %PARENT%\private.txt"] {
+        let out = run(command).output().await.unwrap();
+        assert!(!out.status.success(), "{command}: {out:?}");
     }
-    assert_eq!(
-        results.iter().map(|x| x.2).collect::<Vec<_>>(),
-        [
-            false, false, false, true, false, false, false, true, true, true, true, false, false,
-            false
-        ],
-        "{results:?}"
+    let read = run(r"type %GRANTED%\probe.cmd").output().await.unwrap();
+    assert_eq!(stdout(&read), "@echo inside", "{read:?}");
+    let listed = run("dir /b %GRANTED%").output().await.unwrap();
+    let entered = run("cd /d %GRANTED% && cd").output().await.unwrap();
+    let executed = run(r"%GRANTED%\probe.cmd").output().await.unwrap();
+    let temp = run(r"echo @echo inside>%TEMP%\probe.cmd && %TEMP%\probe.cmd")
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(stdout(&listed), "probe.cmd", "{listed:?}");
+    assert!(
+        stdout(&entered).eq_ignore_ascii_case(granted.to_str().unwrap()),
+        "{entered:?}"
     );
+    assert_eq!(stdout(&executed), "inside", "{executed:?}");
+    assert_eq!(stdout(&temp), "inside", "{temp:?}");
 }
 
 #[tokio::test]

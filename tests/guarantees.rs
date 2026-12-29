@@ -414,27 +414,24 @@ impl Swap {
 
     /// Replace the swapped directory with a link to the target.
     ///
-    /// On Windows the host does it, as a junction (which needs no privilege):
-    /// a sandboxed process cannot list or enter a granted directory there
-    /// (lexoliu/heel#131), so it cannot reach the swap. What the guarantee is
-    /// about is unchanged: the sandbox cannot write through the planted link,
-    /// and the next build refuses the redirected grant.
+    /// Leave the directory before removing it, then let the confined
+    /// process create the junction without help from the host.
     #[cfg(windows)]
-    async fn plant_link(&self, _sandbox: &Sandbox) {
-        std::fs::remove_dir_all(&self.swapped).expect("the host removes the directory");
-        let mklink = std::process::Command::new("cmd.exe")
-            .args(["/C", "mklink", "/J"])
-            .arg(&self.swapped)
-            .arg(&self.target)
+    async fn plant_link(&self, sandbox: &Sandbox) {
+        let output = sandbox
+            .command("cmd.exe")
+            .args([
+                "/D",
+                "/C",
+                "cd /d %PARENT% && rmdir %SWAPPED% && mklink /J %SWAPPED% %DESTINATION%",
+            ])
+            .env("PARENT", self.parent.to_str().expect("test parent"))
+            .env("SWAPPED", self.swapped.to_str().expect("swapped path"))
+            .env("DESTINATION", self.target.to_str().expect("link target"))
             .output()
+            .await
             .expect("cmd.exe runs");
-        assert!(
-            mklink.status.success(),
-            "the host must create the junction (exit code {:?}): {}{}",
-            mklink.status.code(),
-            stdout(&mklink),
-            stderr(&mklink)
-        );
+        assert!(output.status.success(), "sandbox junction: {output:?}");
     }
 
     /// The swapped directory becomes a link to the target, then the sandboxed
