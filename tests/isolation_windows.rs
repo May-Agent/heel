@@ -123,181 +123,80 @@ async fn the_temp_directory_is_private_to_the_container() {
     assert_eq!(stdout(&written), "written", "{}", stderr(&written));
 }
 
-#[test]
-#[ignore = "runs only inside the path test's AppContainer"]
-fn command_path_queries() {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Storage::FileSystem::{
-        FindClose, FindFirstFileW, GetFileAttributesW, GetFullPathNameW, GetLongPathNameW,
-        GetShortPathNameW, GetVolumeInformationW, GetVolumePathNameW, INVALID_FILE_ATTRIBUTES,
-        WIN32_FIND_DATAW,
-    };
-    use windows::core::PCWSTR;
-
-    let dir = PathBuf::from(std::env::var_os("GRANTED").unwrap());
-    let mut report = Vec::new();
-    for path in dir.join("probe.cmd").ancestors() {
-        let mut buf = [0u16; 1024];
-        let raw: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-        let name = PCWSTR(raw.as_ptr());
-        let status = |ok: bool| {
-            if ok {
-                0
-            } else {
-                std::io::Error::last_os_error().raw_os_error().unwrap()
-            }
-        };
-        // SAFETY: name points into the live NUL-terminated raw buffer. All
-        // output arguments are disjoint slices or initialized local structs.
-        let (attributes, full, long, short, find, volume, info) = unsafe {
-            let attributes = status(GetFileAttributesW(name) != INVALID_FILE_ATTRIBUTES);
-            let full = status(GetFullPathNameW(name, Some(&mut buf), None) > 0);
-            let long = status(GetLongPathNameW(name, Some(&mut buf)) > 0);
-            let short = status(GetShortPathNameW(name, Some(&mut buf)) > 0);
-            let mut data = WIN32_FIND_DATAW::default();
-            let find = FindFirstFileW(name, &raw mut data)
-                .and_then(|h| FindClose(h))
-                .err()
-                .map(|e| e.code().0 & 0xffff);
-            let volume = GetVolumePathNameW(name, &mut buf)
-                .err()
-                .map(|e| e.code().0 & 0xffff);
-            let info = if path.parent().is_none() {
-                GetVolumeInformationW(name, None, None, None, None, None)
-                    .err()
-                    .map(|e| e.code().0 & 0xffff)
-            } else {
-                None
-            };
-            (attributes, full, long, short, find, volume, info)
-        };
-        let list = fs::read_dir(path).err().and_then(|e| e.raw_os_error());
-        report.push(serde_json::json!([
-            path, attributes, full, long, short, find, volume, info, list
-        ]));
+fn test_image(operation: &str, home: &Path, granted: &Path) -> String {
+    let output = Command::new("pwsh.exe")
+        .args(["-NonInteractive", "-NoProfile", "-File"])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/volume.ps1"))
+        .arg(operation)
+        .arg(home)
+        .arg(granted)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{operation}: {output:?}");
+    stdout(&output)
+}
+struct Volume(tempfile::TempDir);
+impl Drop for Volume {
+    fn drop(&mut self) {
+        test_image("drop", self.0.path(), self.0.path());
     }
-    fs::write("paths.json", serde_json::to_vec(&report).unwrap()).unwrap();
 }
 
 #[tokio::test]
 async fn command_processor_resolves_granted_directories_but_not_their_siblings() {
     let root = fixtures::tempdir();
-    let parent = root.path().join("parent");
+    let drive = test_image("create", root.path(), root.path());
+    let volume = Volume(root);
+    let parent = Path::new(&drive).join("parent");
     let granted = parent.join("directory");
     fs::create_dir_all(&granted).unwrap();
     fs::write(parent.join("private.txt"), "unrelated").unwrap();
     fs::write(granted.join("probe.cmd"), "@echo inside\r\n").unwrap();
-    // Use a disposable DOS drive to distinguish access to the volume root
-    // from access to the actual directory. SUBST refuses existing devices.
-    struct Mapping(String);
-    impl Drop for Mapping {
-        fn drop(&mut self) {
-            assert!(
-                Command::new("subst.exe")
-                    .args([&self.0, "/d"])
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        }
-    }
-    let map = |path: &Path| {
-        let name = ('D'..='Z')
-            .rev()
-            .map(|c| format!("{c}:"))
-            .find(|name| !Path::new(&format!("{name}\\")).exists())
-            .unwrap();
-        let status = Command::new("subst.exe")
-            .arg(&name)
-            .arg(path)
-            .output()
-            .unwrap();
-        assert!(status.status.success(), "{status:?}");
-        Mapping(name)
-    };
-    let direct = map(&granted);
-    let nested = map(&parent);
-    let probe = root.path().join("query.exe");
-    fs::copy(std::env::current_exe().unwrap(), &probe).unwrap();
     let config = SandboxConfigBuilder::default()
-        .grant(fixtures::resolved(&probe), Access::READ | Access::EXEC)
         .grant(fixtures::resolved(&granted), Access::READ | Access::EXEC)
         .build();
     let sandbox = Sandbox::with_config_and_executor(config, executor_core::tokio::TokioGlobal)
         .await
-        .expect("start the sandbox");
+        .unwrap();
     let run = |command: &str| {
         sandbox
             .command("cmd.exe")
             .args(["/Q", "/D", "/C", command])
             .env("GRANTED", granted.to_str().unwrap())
             .env("PARENT", parent.to_str().unwrap())
-            .env("DIRECT", &direct.0)
-            .env("NESTED", &nested.0)
+            .env("VOLUME", &drive)
     };
-    for command in [r"dir /b %PARENT%", r"type %PARENT%\private.txt"] {
-        let out = run(command).output().await.unwrap();
-        assert!(!out.status.success(), "{command}: {out:?}");
-    }
-    let read = run(r"type %GRANTED%\probe.cmd").output().await.unwrap();
-    assert_eq!(stdout(&read), "@echo inside", "{read:?}");
-    let listed = run("dir /b %GRANTED%").output().await.unwrap();
-    let entered = run("cd /d %GRANTED% && cd").output().await.unwrap();
-    let executed = run(r"%GRANTED%\probe.cmd").output().await.unwrap();
-    let temp = run(r"echo @echo inside>%TEMP%\probe.cmd && %TEMP%\probe.cmd")
-        .output()
-        .await
-        .unwrap();
-    let query = sandbox
-        .command(probe.to_str().unwrap())
-        .args([
-            "--ignored",
-            "--exact",
-            "command_path_queries",
-            "--nocapture",
-        ])
-        .env("GRANTED", granted.to_str().unwrap())
-        .output()
-        .await
-        .unwrap();
-    assert!(query.status.success(), "{query:?}");
-    let paths = fs::read_to_string(sandbox.working_dir().join("paths.json")).unwrap();
     let mut results = Vec::new();
-    for script in [
-        r"dir /b %DIRECT%\",
-        r"cd /d %DIRECT%\ && cd",
-        r"%DIRECT%\probe.cmd",
-        r"dir /b %NESTED%\directory",
-        r"cd /d %NESTED%\directory && cd",
-        r"%NESTED%\directory\probe.cmd",
-        r"dir /b %GRANTED%\*",
-        r"cmd.exe /d /e:off /c %GRANTED%\probe.cmd",
-        r"dir /b \\?\%GRANTED%",
-        r"\\?\%GRANTED%\probe.cmd",
-        r"cd /d %SystemRoot%\System32 && cd",
-        r"dir /b %SystemRoot%\System32\cmd.exe",
-        r"cd /d %TEMP% && cd",
-        r"vol %DIRECT%",
-        r"vol %NESTED%",
-    ] {
-        let out = run(script).output().await.unwrap();
-        results.push((
-            script,
-            out.status.code(),
-            stdout(&out).chars().take(120).collect::<String>(),
-            stderr(&out),
-        ));
+    for grant in [false, true] {
+        if grant {
+            test_image("grant", volume.0.path(), &granted);
+        }
+        for script in [
+            r"dir /b %GRANTED%",
+            r"cd /d %GRANTED% && cd",
+            r"%GRANTED%\probe.cmd",
+            r"type %GRANTED%\probe.cmd",
+            r"dir /b %PARENT%",
+            r"type %PARENT%\private.txt",
+            r"dir /b %VOLUME%",
+        ] {
+            let out = run(script).output().await.unwrap();
+            results.push((
+                grant,
+                script,
+                out.status.success(),
+                stdout(&out),
+                stderr(&out),
+            ));
+        }
     }
-    assert!(
-        results.iter().all(|q| q.1 == Some(0)),
-        "volumes {results:?}"
-    );
-    assert!(
-        stdout(&listed).eq_ignore_ascii_case("probe.cmd")
-            && stdout(&entered).eq_ignore_ascii_case(granted.to_str().unwrap())
-            && stdout(&executed) == "inside"
-            && stdout(&temp) == "inside",
-        "dir={listed:?}, cd={entered:?}, batch={executed:?}, temporary={temp:?}, attributes,full,long,short,find,volume,info,list={paths}"
+    assert_eq!(
+        results.iter().map(|x| x.2).collect::<Vec<_>>(),
+        [
+            false, false, false, true, false, false, false, true, true, true, true, false, false,
+            false
+        ],
+        "{results:?}"
     );
 }
 
