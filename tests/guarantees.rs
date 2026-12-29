@@ -414,26 +414,32 @@ impl Swap {
 
     /// Replace the swapped directory with a link to the target.
     ///
-    /// Leave the directory before removing it, then let the confined
-    /// process create the junction without help from the host.
+    /// The confined process can leave and remove the directory. Windows
+    /// denies it junction creation, so the host plants the junction before
+    /// checking that the sandbox still cannot write through it.
     #[cfg(windows)]
     async fn plant_link(&self, sandbox: &Sandbox) {
-        let output = sandbox
+        let removed = sandbox
             .command("cmd.exe")
-            .args([
-                "/D",
-                "/C",
-                "cd /d %PARENT% || exit /b 20 & rmdir %SWAPPED% || exit /b 21 & mklink /J %SWAPPED% %DESTINATION% || exit /b 22",
-            ])
+            .args(["/D", "/C", "cd /d %PARENT% && rmdir %SWAPPED%"])
             .env("PARENT", self.parent.to_str().expect("test parent"))
             .env("SWAPPED", self.swapped.to_str().expect("swapped path"))
-            .env("DESTINATION", self.target.to_str().expect("link target"))
             .output()
             .await
             .expect("cmd.exe runs");
+        assert!(removed.status.success(), "sandbox removal: {removed:?}");
+        let mklink = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&self.swapped)
+            .arg(&self.target)
+            .output()
+            .expect("cmd.exe runs");
         assert!(
-            output.status.success(),
-            "sandbox junction (20 cd, 21 rmdir, 22 mklink): {output:?}"
+            mklink.status.success(),
+            "the host must create the junction (exit code {:?}): {}{}",
+            mklink.status.code(),
+            stdout(&mklink),
+            stderr(&mklink)
         );
     }
 
