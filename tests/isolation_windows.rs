@@ -187,6 +187,36 @@ async fn command_processor_resolves_granted_directories_but_not_their_siblings()
     fs::create_dir_all(&granted).unwrap();
     fs::write(parent.join("private.txt"), "unrelated").unwrap();
     fs::write(granted.join("probe.cmd"), "@echo inside\r\n").unwrap();
+    // Use a disposable DOS drive to distinguish access to the volume root
+    // from access to the actual directory. SUBST refuses existing devices.
+    struct Mapping(String);
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            assert!(
+                Command::new("subst.exe")
+                    .args([&self.0, "/d"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+    }
+    let map = |path: &Path| {
+        let name = ('D'..='Z')
+            .rev()
+            .map(|c| format!("{c}:"))
+            .find(|name| !Path::new(&format!("{name}\\")).exists())
+            .unwrap();
+        let status = Command::new("subst.exe")
+            .arg(&name)
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+        Mapping(name)
+    };
+    let direct = map(&granted);
+    let nested = map(&parent);
     let probe = root.path().join("query.exe");
     fs::copy(std::env::current_exe().unwrap(), &probe).unwrap();
     let config = SandboxConfigBuilder::default()
@@ -202,6 +232,8 @@ async fn command_processor_resolves_granted_directories_but_not_their_siblings()
             .args(["/Q", "/D", "/C", command])
             .env("GRANTED", granted.to_str().unwrap())
             .env("PARENT", parent.to_str().unwrap())
+            .env("DIRECT", &direct.0)
+            .env("NESTED", &nested.0)
     };
     for command in [r"dir /b %PARENT%", r"type %PARENT%\private.txt"] {
         let out = run(command).output().await.unwrap();
@@ -230,6 +262,36 @@ async fn command_processor_resolves_granted_directories_but_not_their_siblings()
         .unwrap();
     assert!(query.status.success(), "{query:?}");
     let paths = fs::read_to_string(sandbox.working_dir().join("paths.json")).unwrap();
+    let mut results = Vec::new();
+    for script in [
+        r"dir /b %DIRECT%\",
+        r"cd /d %DIRECT%\ && cd",
+        r"%DIRECT%\probe.cmd",
+        r"dir /b %NESTED%\directory",
+        r"cd /d %NESTED%\directory && cd",
+        r"%NESTED%\directory\probe.cmd",
+        r"dir /b %GRANTED%\*",
+        r"cmd.exe /d /e:off /c %GRANTED%\probe.cmd",
+        r"dir /b \\?\%GRANTED%",
+        r"\\?\%GRANTED%\probe.cmd",
+        r"cd /d %SystemRoot%\System32 && cd",
+        r"dir /b %SystemRoot%\System32\cmd.exe",
+        r"cd /d %TEMP% && cd",
+        r"vol %DIRECT%",
+        r"vol %NESTED%",
+    ] {
+        let out = run(script).output().await.unwrap();
+        results.push((
+            script,
+            out.status.code(),
+            stdout(&out).chars().take(120).collect::<String>(),
+            stderr(&out),
+        ));
+    }
+    assert!(
+        results.iter().all(|q| q.1 == Some(0)),
+        "volumes {results:?}"
+    );
     assert!(
         stdout(&listed).eq_ignore_ascii_case("probe.cmd")
             && stdout(&entered).eq_ignore_ascii_case(granted.to_str().unwrap())
