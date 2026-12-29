@@ -226,9 +226,9 @@ impl Container {
         self.profile.folder()
     }
 
-    /// The base Windows appends the profile suffix to for child `LOCALAPPDATA`.
-    pub(crate) fn local_app_data(&self) -> &Path {
-        self.profile.local_app_data()
+    /// The launch base and resulting temporary directory.
+    pub(super) fn private_paths(&self) -> (&Path, &Path) {
+        self.profile.paths()
     }
 
     /// Open the configured paths to this container.

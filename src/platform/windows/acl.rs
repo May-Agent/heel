@@ -696,6 +696,11 @@ pub(crate) fn unredirected_name(path: &Path) -> io::Result<String> {
     open_unredirected(path, READ_CONTROL.0).map(|opened| opened.name)
 }
 
+/// Anchor profile-relative creation to the verified directory handle.
+pub(super) fn profile_root(path: &Path) -> io::Result<OwnedHandle> {
+    open_unredirected(path, super::container::TRAVERSE).map(|opened| opened.handle)
+}
+
 /// The raw handle of an owned one, for the Win32 calls.
 fn raw(handle: &OwnedHandle) -> HANDLE {
     HANDLE(handle.as_raw_handle().cast())

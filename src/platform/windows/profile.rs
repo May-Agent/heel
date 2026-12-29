@@ -8,16 +8,29 @@
 //! creation call's allocation, so the profile is a `Send`/`Sync` value.
 
 use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
+use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows::Wdk::Storage::FileSystem::{
+    FILE_DIRECTORY_FILE, FILE_OPEN_IF, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+};
+use windows::Win32::Foundation::{
+    ERROR_ALREADY_EXISTS, HANDLE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, UNICODE_STRING,
+};
 use windows::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile,
     DeriveAppContainerSidFromAppContainerName, GetAppContainerFolderPath,
 };
+use windows::Win32::Storage::FileSystem::{
+    DDD_EXACT_MATCH_ON_REMOVE, DDD_NO_BROADCAST_SYSTEM, DDD_REMOVE_DEFINITION, DefineDosDeviceW,
+    FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+    SYNCHRONIZE,
+};
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::core::{HRESULT, PCWSTR, PWSTR};
+use windows::Win32::System::IO::IO_STATUS_BLOCK;
+use windows::core::{HRESULT, HSTRING, PCWSTR, PWSTR};
 
 use super::machine_lock;
 use super::sid::Sid;
@@ -29,17 +42,14 @@ use super::{Win32Failure, wide};
 /// its named profile and its persistent package SID.
 #[derive(Debug)]
 pub(crate) struct Profile {
+    /// Drop the per-sandbox alias before removing the underlying profile.
+    paths: PrivatePaths,
     /// Owns the system registration and deletes it when this profile is dropped.
     _registration: Option<Registration>,
     /// The package SID used by the token and persistent grants.
     sid: Sid,
-    /// The `GetAppContainerFolderPath` folder for this package SID. Windows
-    /// appends `Packages\<profile>\AC` to the launch block's `LOCALAPPDATA`;
-    /// this folder's `Temp` child is created with the profile and supplied as
-    /// the child's temporary directory.
+    /// The real package directory used for persistent records and volume grants.
     folder: PathBuf,
-    /// The base path Windows uses before appending the profile suffix.
-    local_app_data: PathBuf,
 }
 
 impl Profile {
@@ -148,17 +158,7 @@ impl Profile {
         registration: Option<Registration>,
     ) -> Result<Self, Win32Failure> {
         let folder = Self::folder_for_sid(&sid)?;
-        let local_app_data = local_app_data(&folder, name)?;
-        let temp = folder.join("Temp");
-        std::fs::create_dir(&temp)
-            .or_else(|source| {
-                if source.kind() == std::io::ErrorKind::AlreadyExists && temp.is_dir() {
-                    Ok(())
-                } else {
-                    Err(source)
-                }
-            })
-            .map_err(Win32Failure::io("create AppContainer Temp directory"))?;
+        let paths = PrivatePaths::new(&folder, name)?;
         tracing::debug!(
             profile = %name,
             sid = %sid.as_string(),
@@ -169,7 +169,7 @@ impl Profile {
             _registration: registration,
             sid,
             folder,
-            local_app_data,
+            paths,
         })
     }
 
@@ -197,10 +197,113 @@ impl Profile {
         &self.folder
     }
 
-    /// The base Windows appends the profile suffix to for child `LOCALAPPDATA`.
-    pub(crate) fn local_app_data(&self) -> &Path {
-        &self.local_app_data
+    pub(super) fn paths(&self) -> (&Path, &Path) {
+        (&self.paths.base, &self.paths.temp)
     }
+}
+
+/// AppContainer startup derives TEMP and TMP by appending the entire package
+/// suffix to LOCALAPPDATA. Short and long name lookups enumerate its parents,
+/// so place that suffix *inside* the profile. A logon-local DOS device starts
+/// lookups there, without exposing any host directory or occupying a drive.
+#[derive(Debug)]
+struct PrivatePaths {
+    device: HSTRING,
+    target: HSTRING,
+    base: PathBuf,
+    temp: PathBuf,
+}
+
+impl PrivatePaths {
+    fn new(folder: &Path, name: &str) -> Result<Self, Win32Failure> {
+        let base = local_app_data(folder, name)?;
+        let relative = folder
+            .strip_prefix(base)
+            .map_err(|_| unexpected_folder(folder, name))?
+            .join("Temp");
+        let mut parent = super::acl::profile_root(folder)
+            .map_err(Win32Failure::grant_at("open profile", folder))?;
+        for component in relative.iter() {
+            parent = subdirectory(&parent, component)?;
+        }
+        // A named profile may have several independent live sandboxes.
+        let id = format!("heel-{:032x}", rand::random::<u128>());
+        let base = PathBuf::from(format!(r"\\?\{id}"));
+        let temp = base.join(relative);
+        let device = HSTRING::from(id.as_str());
+        let target = HSTRING::from(folder);
+        // SAFETY: both strings are NUL-terminated and live through the call.
+        unsafe { DefineDosDeviceW(DDD_NO_BROADCAST_SYSTEM, &device, &target) }
+            .map_err(Win32Failure::call("DefineDosDeviceW"))?;
+        Ok(Self {
+            device,
+            target,
+            base,
+            temp,
+        })
+    }
+}
+
+impl Drop for PrivatePaths {
+    fn drop(&mut self) {
+        // SAFETY: these are exactly the strings retained at creation. Remove
+        // only this definition even if another mapping was added later.
+        if let Err(error) = unsafe {
+            DefineDosDeviceW(
+                DDD_NO_BROADCAST_SYSTEM | DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE,
+                &self.device,
+                &self.target,
+            )
+        } {
+            tracing::warn!(path=%self.base.display(),%error,"failed to remove profile alias");
+        }
+    }
+}
+
+/// A named profile is writable by its other instances. Never create a
+/// directory by following an existing junction out of that profile.
+fn subdirectory(
+    parent: &OwnedHandle,
+    component: &std::ffi::OsStr,
+) -> Result<OwnedHandle, Win32Failure> {
+    let mut text = component.encode_wide().collect::<Vec<_>>();
+    let length = u16::try_from(std::mem::size_of_val(text.as_slice()))
+        .map_err(|_| Win32Failure::Invalid("profile component exceeds UNICODE_STRING".into()))?;
+    let name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: PWSTR(text.as_mut_ptr()),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: u32::try_from(std::mem::size_of::<OBJECT_ATTRIBUTES>())
+            .expect("fixed-size object attributes"),
+        RootDirectory: HANDLE(parent.as_raw_handle()),
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        ..Default::default()
+    };
+    let mut handle = HANDLE::default();
+    // SAFETY: the name is one counted component. The parent, buffer and
+    // output pointers are live through this synchronous directory open.
+    unsafe {
+        NtCreateFile(
+            &mut handle,
+            FILE_TRAVERSE | SYNCHRONIZE,
+            &attributes,
+            &mut IO_STATUS_BLOCK::default(),
+            None,
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN_IF,
+            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            None,
+            0,
+        )
+    }
+    .ok()
+    .map_err(Win32Failure::call("NtCreateFile (private directory)"))?;
+    // SAFETY: NtCreateFile returned a new owned handle on success.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle.0) })
 }
 
 /// Owns an AppContainer registration and deletes it when dropped.

@@ -137,6 +137,9 @@ which = "7"
 # The Win32 calls the AppContainer backend makes directly: profiles, SIDs and
 # ACLs, the loopback exemption, job objects, and the attributed launch.
 windows = { version = "0.62", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_System_IO",
     "Win32_Foundation",
     "Win32_NetworkManagement_WindowsFirewall",
     "Win32_Security",
